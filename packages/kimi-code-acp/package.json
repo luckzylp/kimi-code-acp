@@ -1,6 +1,6 @@
 {
   "name": "kimi-acp",
-  "version": "0.30.2",
+  "version": "0.30.3",
   "private": true,
   "description": "An independent ACP agent for kimi-code",
   "license": "MIT",
