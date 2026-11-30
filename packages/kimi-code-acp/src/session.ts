@@ -803,26 +803,14 @@ export class SessionBridge {
         }
         // Engine 2.8 runs a prompt as one turn (model steps and tool calls are
         // steps inside it), so the turn's end is the run's end — the same
-        // settlement the upstream ACP server uses. Only a command the turn
-        // backgrounded (its timeout moved it to background) keeps the run
-        // alive: the engine reports it from the turn it starts on completion,
-        // and until then the client must stay busy rather than think the
-        // request is answered while its output is still arriving. A steered
-        // prompt waiting for its turn takes precedence: it is the next turn.
+        // settlement the upstream ACP server uses. A command the turn moved to
+        // the background keeps running, but it does not hold the prompt: its
+        // result arrives in an engine turn of its own, and the client can send
+        // meanwhile. A goal's continuation turns are the exception: the run
+        // they belong to waits for the goal itself.
         const reason = turnStopReason(event.reason, event.error);
-        // A goal's continuation turns end one after another; the run they
-        // belong to waits for the goal itself (a cancel still settles it here).
         if (run.goal === true && reason !== 'cancelled') {
           this.deferred = { run, reason };
-          return;
-        }
-        if (reason !== 'cancelled' && this.heldTasks.size > 0 && !this.hasQueuedRun()) {
-          this.deferred = { run, reason };
-          log.info('acp: run waits for background work', {
-            sessionId: this.sessionId,
-            turnId: event.turnId,
-            tasks: [...this.heldTasks],
-          });
           return;
         }
         this.settle(run, reason);

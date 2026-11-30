@@ -232,11 +232,10 @@ verified end to end.** Present today:
   `terminal_output`
  - the **run** model: engine 2.8 runs a prompt as one turn (model steps and
    tool calls are steps inside it), so a prompt settles when its turn ends, with
-   `end_turn` / `cancelled` / `refusal` mapped from the turn's reason — unless
-   a command the turn moved to the background at its timeout is still running:
-   the run then waits for the turn the engine opens with that command's result
-   (a `run_in_background` task never holds it, and a prompt the user steers in
-   meanwhile takes the session, so every prompt still settles with its own turn)
+   `end_turn` / `cancelled` / `refusal` mapped from the turn's reason. A command
+   the turn moved to the background at its timeout keeps running but no longer
+   holds the prompt: its result arrives as an engine turn with one note, and the
+   client can send meanwhile. Only a goal run outlives its turns.
 - coalesced `agent_message_chunk` / `agent_thought_chunk` streaming with one
   `messageId` per message, through a single ordered outbox
 - **tool cards**: title/kind/status, `rawInput`/`rawOutput`, diff content,
