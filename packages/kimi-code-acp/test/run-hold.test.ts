@@ -510,4 +510,37 @@ describe('a run and the background work its turn started', () => {
     expect(state.reason).toBe('end_turn');
     expect(bridge.isBusy()).toBe(false);
   });
+  it('does not let an old turn or another prompt settle a newer run', async () => {
+    const { bridge, emit } = bridgeWith();
+    // The previous turn is still ending when the new prompt is submitted.
+    emit(turnStarted(8));
+    const run = observe(bridge.prompt('continue') as Promise<string>);
+    await sleep(10);
+
+    // A background task's prompt.completed can land in the same tick; it does
+    // not own this run.
+    emit({ type: 'prompt.completed', agentId: 'main', promptId: 'task:bash-1:completed', reason: 'completed' });
+    await sleep(5);
+    expect(run.reason).toBeUndefined();
+
+    // The old turn ending must not answer the new prompt either.
+    emit(turnEnded(8));
+    await sleep(5);
+    expect(run.reason).toBeUndefined();
+
+    // The new run's own turn settles it.
+    emit(turnEnded(9));
+    await sleep(5);
+    expect(run.reason).toBe('end_turn');
+  });
+
+  it('settles a run on its own prompt.completed', async () => {
+    const { bridge, emit } = bridgeWith();
+    const run = observe(bridge.prompt('do it') as Promise<string>);
+    await sleep(10);
+    emit({ type: 'prompt.completed', agentId: 'main', promptId: 'prompt_1', reason: 'completed' });
+    await sleep(5);
+    expect(run.reason).toBe('end_turn');
+  });
+
 });

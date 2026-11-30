@@ -86,6 +86,8 @@ interface Run {
   onFirstTurnText?: ((text: string) => void) | undefined;
   /** Whether that first-turn text has already been reported. */
   firstTurnTextReported?: boolean;
+  /** The turn that was already running when this run's prompt was submitted. */
+  skipTurnId?: number;
 }
 
 /** A run whose turn ended while background work it started still runs. */
@@ -220,6 +222,8 @@ export class SessionBridge {
   private goalId: string | undefined;
   /** Whether a main-agent turn is running, i.e. the run has live work. */
   private turnActive = false;
+  /** The turn currently running, so a late end of it cannot settle a newer run. */
+  private activeTurnId: number | undefined;
   /** Assistant text of the turn in progress, for the first-turn title context. */
   private turnAssistantText = '';
   /** Background tasks this run started and the client is still waiting on. */
@@ -302,6 +306,7 @@ export class SessionBridge {
         reject,
         settled: false,
         promptId,
+        ...(this.turnActive && this.activeTurnId !== undefined ? { skipTurnId: this.activeTurnId } : {}),
         ...(options.onFirstTurnText === undefined ? {} : { onFirstTurnText: options.onFirstTurnText }),
       };
       this.queuedRuns.push(run);
@@ -496,6 +501,7 @@ export class SessionBridge {
         reject,
         settled: false,
         ...(options.goal === true ? { goal: true } : {}),
+        ...(this.turnActive && this.activeTurnId !== undefined ? { skipTurnId: this.activeTurnId } : {}),
         ...(options.onFirstTurnText === undefined ? {} : { onFirstTurnText: options.onFirstTurnText }),
       };
       this.run = run;
@@ -683,6 +689,7 @@ export class SessionBridge {
     switch (event.type) {
       case 'turn.started': {
         this.turnActive = true;
+        this.activeTurnId = event.turnId;
         this.turnAssistantText = '';
         // A turn that started after a task ended owns the next stretch of work;
         // the grace timer must not settle the run behind its back.
@@ -764,6 +771,17 @@ export class SessionBridge {
         this.thought.flushNow();
         this.messageId = undefined;
         const run = this.run;
+        // A prompt can be submitted while the previous turn is still ending.
+        // That old turn must not settle the new run; its own turn is next.
+        if (run !== undefined && !run.settled && run.skipTurnId === event.turnId) {
+          run.skipTurnId = undefined;
+          this.turnAssistantText = '';
+          log.info('acp: turn ended before the new run started', {
+            sessionId: this.sessionId,
+            turnId: event.turnId,
+          });
+          return;
+        }
         if (run !== undefined && !run.settled && event.reason === 'completed' && run.firstTurnTextReported !== true) {
           // The first completed turn's answer is the only extra context the
           // title request gets; a later goal turn must not replace it.
@@ -827,12 +845,26 @@ export class SessionBridge {
         // Some engine paths report the prompt itself instead of a turn end.
         const run = this.run;
         if (run === undefined || run.settled) return;
+        // A background task's prompt.completed can arrive in the same tick as
+        // a new user prompt; only the run that owns that prompt may settle.
+        const promptId = (event as { readonly promptId?: unknown }).promptId;
+        if (typeof promptId === 'string' && promptId !== run.promptId) {
+          log.info('acp: prompt completion belongs to another run', {
+            sessionId: this.sessionId,
+            promptId,
+            runPromptId: run.promptId ?? null,
+          });
+          return;
+        }
         this.settle(run, turnStopReason(event.reason ?? 'completed', undefined));
         return;
       }
       case 'prompt.aborted': {
         const run = this.run;
-        if (run !== undefined && !run.settled) this.settle(run, 'cancelled');
+        if (run === undefined || run.settled) return;
+        const promptId = (event as { readonly promptId?: unknown }).promptId;
+        if (typeof promptId === 'string' && promptId !== run.promptId) return;
+        this.settle(run, 'cancelled');
         return;
       }
       case 'goal.updated': {
