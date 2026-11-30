@@ -4,7 +4,7 @@ Three layers, all reproducible from a clean checkout after `node scripts/upstrea
 
 | Layer | Command | What it proves |
 |---|---|---|
-| unit (vitest) | `node scripts/test.mjs` | pure projections: run model, tool cards, replay, commands, v2 translation, wire-contract shapes |
+| unit (vitest) | `node scripts/test.mjs` | pure projections: run model, tool cards, replay, commands, titles, v2 translation, wire-contract shapes |
 | end-to-end | `node scripts/e2e.mjs` | one real agent process per scenario: handshake, terminals, permissions, MCP, steering, config, v2 |
 | protocol suite | `node scripts/protocol-suite.mjs [filter]` | the full ACP surface against a real engine and a fake provider, as Zed and AIR send it |
 
@@ -25,7 +25,7 @@ node scripts/protocol-suite.mjs 'v2'
 The cases are grouped in `scripts/protocol-suite.mjs` by area (handshake,
 session lifecycle, prompt, permissions, terminals, MCP, goal, cursors/rewind,
 notices/compaction, AIR extensions, config/modes, commands, v2, transport
-robustness). Current count: **97 cases**.
+robustness). Current count: **107 cases**.
 
 Expected values are derived from the ACP v1/v2 schemas (the emitted payloads
 are parsed with the SDK's zod schemas in the contract tests) and from Zed

@@ -37,7 +37,7 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `_session/rewind` (AIR extension) | implemented | drops the user message a cursor names and everything after it (`undoHistory` per dropped turn); `{rewound:false,reason:'busy'}` mid-run; unknown cursors are rejected |
 | `_session/rename` (AIR extension) | implemented | renames through `harness.renameSession`; the title update is emitted and `session/list` reflects it |
 | `session/set_title` | implemented | the ACP title request; returns the trimmed title and emits `session_info_update` (also advertised as `sessionCapabilities.title`) |
-| `session_info_update` | implemented | title + `updatedAt` on title changes, and the stored title after `session/load`; the engine's easy title arrives on its own, and the adapter generates an AI title after the first completed turn (engine generator is managed-Kimi-OAuth only; first-line fallback, `autoSessionTitle` gate) |
+| `session_info_update` | implemented | title + `updatedAt` on title changes (the zero-token fallback, the generated answer, user renames), and the stored title after `session/load`; the engine's prompt-derived placeholder is dropped |
 | `subagent_update` | implemented | clients that declare `subagents`: one announcement per child (title/description/inherited cwd), state patches `running`/`idle` (stop reason), and the child's `agent_message_chunk`/`agent_thought_chunk` on its own session id; a child `turn.ended` never settles the parent |
 | `_session/batch_get` (AIR) | implemented | rows for named sessions (`-32002` for an unknown id) |
 | `_session/list/subscribe` / `unsubscribe` / `changes` (AIR) | implemented | per-cwd subscription; changes on create, rename, delete and turn end; unsubscribe is idempotent |
@@ -114,7 +114,7 @@ for registry agents, or AIR moving to v2). Checklist:
 | `available_commands_update` | implemented | only commands with no native ACP surface: goal, swarm, tower, compact, status, usage, title, undo, tasks, mcp, init, plus session skills. `/model`, `/effort`, `/plugins`, `/permission`, `/logout`, `/help`, `/plan`, `/yolo`, `/auto` and plugin commands are removed entirely — model/effort and modes live in the config pickers and `session/set_mode`, logout is the ACP `logout` request, help is the client's own; `/add-dir` stays callable but hidden |
 | `current_mode_update` | implemented | `session/set_mode` |
 | `config_option_update` | implemented | model / thinking / mode changes |
-| `session_info_update` | implemented | engine-generated titles (`session.meta.updated`) |
+| `session_info_update` | implemented | generated/fallback/user titles and `updatedAt`; the engine's prompt-derived placeholder is filtered |
 | `usage_update` | implemented | after setup, each turn end, and configuration changes |
 | `prompt_suggestions_update` | v1 only | after each turn when the client advertises `session.promptSuggestions` and the engine's `prompt_prediction` experiment is on; the pinned v2 draft's parser does not carry that client capability, so v2 sessions do not announce it (the translator already passes the update through for when the draft moves) |
 | `cursor_update` | implemented | one per user prompt when the client advertises `session.cursors`; live prompts anchor after the previous entity, replayed ones before their message |
@@ -134,30 +134,53 @@ for registry agents, or AIR moving to v2). Checklist:
   so a text block sent later (streamed arguments, the result) would take the
   terminal off the card and leave the output as prose. Cards without a terminal
   get the result as fenced text.
-- **Session titles** (manual): `/title` with no argument summarizes the whole
-  conversation with the session's own model — the engine's title generator
-  (`source: 'digest'`) when it answers, otherwise a digest of the session
-  history (`user:`/`assistant:` per exchange, 3000 characters, ends kept) sent
-  to the session's provider — and renames the session; `/title <text>` sets one. Nothing is generated on its own — a prompt
-  leaves the thread untitled — and `session/set_title`, `_session/rename` and
-  `session/load`'s stored title behave as before.
-- **Session titles (engine placeholder)**: the engine names an untitled session after its first
-  prompt (a `session.meta.updated` placeholder carrying `lastPrompt`); the
-  adapter does not publish that, so a thread is never named after the user's
-  first message. The title comes from the session's own model after the first
-  turn, and a session restored with a real title (`titleKind` `custom` or
-  `generated`) keeps it — the next prompt of a restored conversation does not
-  rename it. One restored with only the placeholder (`replaceable`, e.g. a
-  first turn that was cancelled) still earns a generated title. Every rename
-  (`/title`, `session/set_title`, `_session/rename`, the generated one) runs
-  under one per-session lock, so a title the user sets while the model is
-  still answering is the last write and always wins. Both the wait for the
-  lock and the rename are bounded (10s): a rename the engine never answers
-  must not block every later one — at the price that such a rename, if it
-  lands after all, can still overwrite what was applied meanwhile.
-  `session/list` summaries carry no `titleKind`; there the placeholder is
-  recognized by being exactly the first 200 characters of `lastPrompt`
-  (`displayTitle`, used for load, restore and list alike).
+- **Session titles** (`src/title.ts`): a new session shows a zero-token
+  fallback at its first prompt (first meaningful line/clause, ≤36 characters),
+  then spends exactly one plain-text completion after the first turn ends,
+  with the session's own model. The request carries the first prompt (≤800
+  UTF-8 bytes) plus the first turn's final assistant text (≤300 characters);
+  a cancelled or failed first turn uses the prompt alone. It asks for a short,
+  complete title (an action plus its object, not a fragment; ideally ≤28
+  characters, never more than 36, in the user's language) with one English and
+  one Chinese example; validation drops a dangling connector, strips leading
+  politeness, and rejects a title that would only fit by cutting a word. The
+  direct request has a 512-token output ceiling (a cap, not a spend: a plain
+  model stops at ~20 tokens, a reasoning one needs room to think — 32 left
+  deepseek empty), 15 s timeout, no tools, no subprocess and no retry — and
+  persists the validated answer through `harness.renameSession`; the engine
+  emits `session.meta.updated`, which the adapter forwards as
+  `session_info_update`. The managed OAuth model (a signed-in Kimi account) has
+  no key the adapter can send, so for it the same single completion goes
+  through `harness.generateSessionTitle({ source, force })` instead of a direct
+  request: `first_turn` when the adapter has the first answer, `user_prompts`
+  otherwise. That path uses the engine's 1000-character excerpt and
+  200-character cap, which the adapter then shortens. `force` is set only for
+  an explicit `/title`; the automatic call passes `force: false`, so an
+  in-flight engine call cannot replace a title the user sets meanwhile (the
+  engine refuses to overwrite a custom title). The title is frozen afterwards.
+  A prompt with no text (images only), a provider failure and a failed
+  validation all leave the
+  fallback/untitled state and never retry. Restored and forked sessions are
+  never auto-titled. `auto_session_title = false` disables it; an adapter-only
+  `[title]` table can override `enabled`, choose `model` (a configured alias;
+  the session model otherwise), and set `max_input_bytes`, `max_output_tokens`
+  and `timeout_secs`. `/title` with no argument generates from the first prompt
+  on request (even when automatic titles are off), `/title <text>` sets one
+  outright, and `session/set_title` / `_session/rename` set one too. A user
+  rename wins: it cancels an in-flight generation and bumps its generation id,
+  so a late answer cannot overwrite it. A custom title reported by the engine
+  (`session.meta.updated` with `isCustomTitle: true`, e.g. set from the TUI or
+  another client) is treated the same way. Every rename runs under one per-session
+  lock, so a title set while the model is answering is the last write. Both the
+  wait for the lock and the rename are bounded (10 s): a rename the engine never
+  answers must not block every later one — at the price that such a rename, if
+  it lands after all, can still overwrite what was applied meanwhile.
+- **Session titles (engine placeholder)**: the engine names an untitled session
+  after its first prompt (a `session.meta.updated` placeholder carrying
+  `lastPrompt`); the adapter does not publish that, so a thread is never named
+  after the user's first message. `session/list` summaries carry no `titleKind`;
+  there the placeholder is recognized by being exactly the first 200 characters
+  of `lastPrompt` (`displayTitle`, used for load, restore and list alike).
 - **Projections for activity ACP has no entity for** (`src/activity.ts`):
   goals (`goal:<id>`), subagents (`subagent:<id>`), compaction notices.
 - **Replay rules** (`src/replay.ts`): injected reminders stripped, TodoList

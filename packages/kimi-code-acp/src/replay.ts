@@ -163,22 +163,37 @@ function userChunk(sessionId: string, text: string, messageId?: string): Session
   };
 }
 
-/** Ids of the user prompts in a replay, in order, for cursor announcements. */
+/** The message fields a first prompt is read from; replay records and live context both fit. */
+interface PromptMessage {
+  readonly role: string;
+  readonly content: readonly { readonly type: string; readonly text?: string | undefined }[];
+  readonly origin?: unknown;
+}
+
 /**
- * The first thing the user said in a replayed history, as a title is generated
- * from it. Engine-started prompts are skipped: they are not the user's words.
+ * The first thing the user actually typed in a message list. Injected context
+ * and engine-started prompts are skipped: they are not the user's words. `/title`
+ * reads it for a loaded session (replay records) and a resumed one (the stored
+ * context), so both name the same prompt.
  */
-export function firstUserText(records: readonly ReplayRecord[]): string | undefined {
-  for (const record of records) {
-    if (record.type !== 'message') continue;
-    const message = record.message;
-    if (message?.role !== 'user' || isAutonomousOrigin(message.origin)) continue;
+export function firstTypedPrompt(messages: readonly PromptMessage[]): string | undefined {
+  for (const message of messages) {
+    if (message.role !== 'user' || isAutonomousOrigin(message.origin)) continue;
     const text = stripInjectedMarkers(textOf(message.content) ?? '').trim();
     if (text.length > 0) return text;
   }
   return undefined;
 }
 
+/** The first user prompt in a replayed history. */
+export function firstUserText(records: readonly ReplayRecord[]): string | undefined {
+  const messages = records.flatMap((record) =>
+    record.type === 'message' && record.message !== undefined ? [record.message] : [],
+  );
+  return firstTypedPrompt(messages);
+}
+
+/** Ids of the user prompts in a replay, in order, for cursor announcements. */
 export function replayedUserMessageIds(records: readonly ReplayRecord[]): string[] {
   const ids: string[] = [];
   for (const record of records) {

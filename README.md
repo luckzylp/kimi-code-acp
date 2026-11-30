@@ -74,6 +74,48 @@ defaultModel = "my-model"
 The protocol suite pins the environment route end to end: the provider receives
 `Authorization: Bearer <key>` on the model request.
 
+### Session titles
+
+A new session shows a fallback from its first prompt and is titled once, after
+the first turn ends, with the session's own model. The one request carries the
+first prompt (≤800 UTF-8 bytes) plus the final assistant text of that turn
+(≤300 characters); a cancelled or failed first turn falls back to the prompt
+alone. The adapter reads an optional `[title]` table that the engine itself
+ignores, so a cheaper model or a smaller budget needs no engine patch:
+
+```toml
+[title]
+enabled = true                   # default: follows auto_session_title
+# model = "deepseek/deepseek-chat"  # a configured [models] alias
+max_input_bytes = 800
+max_output_tokens = 512          # a ceiling, not a spend — see below
+timeout_secs = 15
+```
+
+The prompt asks for a **short, complete** title — ideally 28 characters or
+fewer, never more than 36, in the user's own language. It must state an action
+and its object (not a bare noun or a list of keywords); validation drops a
+dangling connector and refuses to fit a title by cutting a word. It carries one
+English and one Chinese example, strips leading politeness (`Please`, `Help
+me`, `请`, `帮我`, `麻烦`), and tells the model that the assistant excerpt only
+clarifies the task. `max_output_tokens` only caps the answer; a model that follows instructions
+emits ~20 tokens and stops whatever the cap. The cap matters for reasoning
+models, which spend their first tokens thinking — a 32-token cap left deepseek
+returning an empty answer every time, so the default leaves room for a short
+reasoning pass. `/title <text>` sets a title outright; `/title` with no
+argument generates one from the first prompt on request.
+`auto_session_title = false` (or `[title] enabled = false`) turns only the
+automatic generation off.
+
+A signed-in Kimi account's managed model has no key the adapter could send, so
+for that one model the title request goes through the engine's own generator
+instead of a direct HTTP call — still a single completion on the session's
+model. With a completed first turn it asks for the engine's `first_turn`
+excerpt (user + answer); otherwise it asks for `user_prompts`. The budget keys
+above describe the direct request: the managed path uses the engine's own
+excerpt (1000 characters) and 200-character title cap, which the adapter then
+shortens to 36. Every other provider is asked directly.
+
 ## Status
 
 **M2 — usable ACP agent with sessions and the client's session surface,
@@ -86,20 +128,32 @@ verified end to end.** Present today:
   live turn produces, with injected reminders (`<system-reminder>`,
   `<task-notification>`) stripped and engine-started turns introduced by the
   same one-line note they get live
-- **session titles**: generated on request only — `/title` (no argument)
-  summarizes the whole conversation (every user turn and its final answer, the
-  way the engine's title digest does, elided to 3000 characters) with the
-  session's own model, and renames the session, so `session_info_update {title,
-  updatedAt}` reaches the client; `/title <text>` sets one outright. A signed-in
-  Kimi account is titled by the engine's own generator (the managed provider);
-  custom endpoints are asked directly. Nothing titles a thread on its own, and
-  the engine's prompt-derived placeholder is never published. `session/set_title` (and the AIR
-  `_session/rename`) also work; `sessionCapabilities` advertises
-  list/delete/fork/resume/close/title
+- **session titles**: a new session shows a zero-token fallback (first
+  meaningful line/clause, at most 36 characters) at its first prompt, then
+  spends one non-streaming completion with the session's own model after the
+  first turn ends. That request carries the first prompt (≤800 UTF-8 bytes)
+  plus the final assistant text of the turn (≤300 characters); a cancelled or
+  failed turn titles from the prompt alone. It asks for a short, complete title
+  (an action plus its object; ideally ≤28 characters, never more than 36, in
+  the user's language; no mid-word cuts), with no tools, no subprocess and no
+  retries; the answer is validated, persisted through the engine, and published
+  as `session_info_update`. A managed-OAuth model is asked through the
+  engine's generator, since the adapter cannot send its token itself. The
+  title is then frozen — later prompts never regenerate it — and a failure
+  leaves the fallback in place. `auto_session_title = false` (or
+  `[title] enabled = false`) turns automatic titles off; `[title] model` can
+  name a cheaper model alias, and `[title] max_input_bytes`,
+  `max_output_tokens` and `timeout_secs` tune the call. `/title <text>` sets a
+  title outright, `/title` with no argument generates one on request, and
+  `session/set_title` / the AIR `_session/rename` behave the same; a title the
+  user sets is final and cancels any generation still in flight. Restored and
+  forked sessions keep their stored title and never auto-generate. The engine's
+  prompt-derived placeholder is never published. `sessionCapabilities`
+  advertises list/delete/fork/resume/close/title
 - **session surface**: model / thinking / mode config options,
   `session/set_config_option`, `session/set_mode`, skills advertised as slash
   commands, `usage_update` after setup and each turn, and
-  `session_info_update` from a title the user generated or set
+  `session_info_update` from a generated, user-set or restored title
 - **prompt content**: text, images (attached to the engine's media store),
   `resource_link` files read on the host and inlined, and embedded resources
 - **cancellation everywhere**: a run, and a permission dialog left open when the
@@ -240,7 +294,7 @@ for session, reject, cancel-in-dialog), shadow terminals, declared and
 client-hosted MCP servers, goal control, config options and modes, reload after a rewind, concurrent
 sessions, workspace skills, every
 supported TUI command with normal and failing arguments, and the v2 draft —
-97 cases against a real engine and a fake provider. The expectations come from Zed's client
+107 cases against a real engine and a fake provider. The expectations come from Zed's client
 ([`docs/zed-acp-behavior.md`](docs/zed-acp-behavior.md)), so the suite doubles
 as a record of what the client actually needs.
 

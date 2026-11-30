@@ -82,6 +82,10 @@ interface Run {
   cancelled?: boolean;
   /** A goal run: its turns end, the goal keeps going, so the run outlives them. */
   goal?: boolean;
+  /** Report the first completed turn's assistant text, once, for titling. */
+  onFirstTurnText?: ((text: string) => void) | undefined;
+  /** Whether that first-turn text has already been reported. */
+  firstTurnTextReported?: boolean;
 }
 
 /** A run whose turn ended while background work it started still runs. */
@@ -183,6 +187,11 @@ export interface SessionBridgeOptions {
   readonly cwd?: string;
   /** Grace before a finished task's continuation turn is expected (tests shrink it). */
   readonly followUpGraceMs?: number;
+  /**
+   * The engine reported a title the user set — including one set by another
+   * client. It is final, so automatic title generation must stand down.
+   */
+  readonly onUserTitle?: (() => void) | undefined;
   readonly send: (notification: SessionNotification) => Promise<void> | void;
 }
 
@@ -211,6 +220,8 @@ export class SessionBridge {
   private goalId: string | undefined;
   /** Whether a main-agent turn is running, i.e. the run has live work. */
   private turnActive = false;
+  /** Assistant text of the turn in progress, for the first-turn title context. */
+  private turnAssistantText = '';
   /** Background tasks this run started and the client is still waiting on. */
   private readonly heldTasks = new Set<string>();
   /** Tool calls launched with `run_in_background`: the model returned control. */
@@ -279,11 +290,20 @@ export class SessionBridge {
    * outcome — the same per-request settlement a queued `session/prompt` has in
    * claude-code-acp.
    */
-  steerAsRun(input: string | readonly PromptPart[]): Promise<StopReason> {
+  steerAsRun(
+    input: string | readonly PromptPart[],
+    options: { readonly onFirstTurnText?: (text: string) => void } = {},
+  ): Promise<StopReason> {
     return new Promise<StopReason>((resolve, reject) => {
       // Our own id, so the turn this prompt gets can be told from any other.
       const promptId = randomUUID();
-      const run: Run = { resolve, reject, settled: false, promptId };
+      const run: Run = {
+        resolve,
+        reject,
+        settled: false,
+        promptId,
+        ...(options.onFirstTurnText === undefined ? {} : { onFirstTurnText: options.onFirstTurnText }),
+      };
       this.queuedRuns.push(run);
       this.options.session.steer(input as string | PromptPart[], { promptId }).catch((error: unknown) => {
         const index = this.queuedRuns.indexOf(run);
@@ -462,13 +482,22 @@ export class SessionBridge {
   prompt(
     input: string | readonly PromptPart[],
     skill?: { readonly name: string; readonly args?: string },
-    options: { readonly goal?: boolean } = {},
+    options: {
+      readonly goal?: boolean;
+      readonly onFirstTurnText?: (text: string) => void;
+    } = {},
   ): Promise<StopReason> {
     if (this.run !== undefined && !this.run.settled) {
       return Promise.reject(new Error('a run is already in progress in this session'));
     }
     return new Promise<StopReason>((resolve, reject) => {
-      const run: Run = { resolve, reject, settled: false, ...(options.goal === true ? { goal: true } : {}) };
+      const run: Run = {
+        resolve,
+        reject,
+        settled: false,
+        ...(options.goal === true ? { goal: true } : {}),
+        ...(options.onFirstTurnText === undefined ? {} : { onFirstTurnText: options.onFirstTurnText }),
+      };
       this.run = run;
       const submission =
         skill === undefined
@@ -654,6 +683,7 @@ export class SessionBridge {
     switch (event.type) {
       case 'turn.started': {
         this.turnActive = true;
+        this.turnAssistantText = '';
         // A turn that started after a task ended owns the next stretch of work;
         // the grace timer must not settle the run behind its back.
         this.cancelDeferredTimer();
@@ -687,6 +717,8 @@ export class SessionBridge {
         return;
       }
       case 'assistant.delta': {
+        // Bounded: a title only needs an excerpt of the first turn's answer.
+        this.turnAssistantText = (this.turnAssistantText + event.delta).slice(0, 8_000);
         this.assistant.push(event.delta);
         return;
       }
@@ -732,6 +764,20 @@ export class SessionBridge {
         this.thought.flushNow();
         this.messageId = undefined;
         const run = this.run;
+        if (run !== undefined && !run.settled && event.reason === 'completed' && run.firstTurnTextReported !== true) {
+          // The first completed turn's answer is the only extra context the
+          // title request gets; a later goal turn must not replace it.
+          run.firstTurnTextReported = true;
+          try {
+            run.onFirstTurnText?.(this.turnAssistantText);
+          } catch (error) {
+            log.warn('acp: first-turn title context failed', {
+              sessionId: this.sessionId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        this.turnAssistantText = '';
         if (run === undefined || run.settled) {
           // A turn nobody prompted: M2 announces it, M0 logs it.
           log.info('acp: turn without a run', { sessionId: this.sessionId, turnId: event.turnId, reason: event.reason });
@@ -887,6 +933,10 @@ export class SessionBridge {
       case 'session.meta.updated': {
         const patch = (event as { readonly patch?: TitlePatch }).patch;
         const title = typeof event.title === 'string' ? event.title : undefined;
+        // Only a user title freezes generation; the engine's own generated
+        // title (isCustomTitle: false) may still be sanitized and renamed by
+        // the adapter when it is the managed-path answer.
+        if (patch?.isCustomTitle === true) this.options.onUserTitle?.();
         if (isPublishableTitle(patch, title)) void this.publishSessionInfo(title);
         return;
       }

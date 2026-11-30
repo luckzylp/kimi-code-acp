@@ -90,7 +90,14 @@ import {
   type UnsubscribeRequest,
 } from './session-index';
 
-import { conversationDigest, generateTitle, withTitleLock } from './title';
+import {
+  fallbackTitle,
+  generateTitle,
+  preprocessPrompt,
+  readTitleSettings,
+  resolveTitleConfig,
+  withTitleLock,
+} from './title';
 import { readClientCapabilities, type ClientCapabilities } from './capabilities';
 import {
   availableBuiltinCommands,
@@ -113,7 +120,7 @@ import { log } from './log';
 import { listProviders } from './providers';
 import { McpBridge } from './mcp-bridge';
 import { buildPrompt } from './prompt';
-import { firstUserText, projectReplay, replayedUserMessageIds, type ReplayRecord } from './replay';
+import { firstTypedPrompt, firstUserText, projectReplay, replayedUserMessageIds, type ReplayRecord } from './replay';
 import {
   parseRewindRequest,
   REWIND_METHOD,
@@ -142,9 +149,23 @@ interface SessionEntry {
   readonly bridge: SessionBridge;
   /** Serializes every rename of this session: the last writer is the user's. */
   titleLock: Promise<void>;
+  /** A final title (user-set or generated): no later generation may replace it. */
   titled: boolean;
   /** The first user text, kept for adapter-side title generation. */
   firstUserText?: string;
+  /**
+   * Automatic title generation has run, or must not run for this session
+   * (restored, forked, or already renamed by the user).
+   */
+  autoTitleAttempted: boolean;
+  /** The fallback is on screen; the one model call awaits the first turn. */
+  autoTitlePending: boolean;
+  /** Snapshot of the automatic-titles setting at session creation. */
+  autoTitleEnabled: boolean;
+  /** Bumped per attempt; a generation whose id is stale never applies. */
+  titleGeneration: number;
+  /** Cancels the in-flight title request when the user renames the session. */
+  titleAbort?: AbortController;
 }
 
 /** The v2 client connection, shared with `v2.ts` (notify/request only). */
@@ -328,6 +349,9 @@ export async function newSession(state: AgentState, params: NewSessionRequest): 
       : { additionalDirs: params.additionalDirectories }),
   });
   const entry = await registerSession(state, session);
+  // Snapshot the switch now: the fallback must be shown at the first prompt,
+  // before an async config read could answer whether titles are enabled.
+  entry.autoTitleEnabled = resolveTitleConfig(config, readTitleSettings(harness.configPath)).enabled;
   const { configOptions, modes } = await surface(state, session);
   log.info('acp: session created', { sessionId: session.id, cwd: params.cwd, model });
   void notifyListChange(state, session.id);
@@ -436,9 +460,15 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
   }
   const existing = state.sessions.get(session.id);
   if (existing !== undefined) return existing;
+  let entry: SessionEntry | undefined;
   const bridge = new SessionBridge({
     sessionId: session.id,
     session,
+    // A title the user set elsewhere (TUI, another client) is final here too:
+    // cancel any automatic generation still in flight.
+    onUserTitle: () => {
+      if (entry !== undefined) markUserTitle(entry);
+    },
     // v2 renders terminals natively, so a v2 session always mirrors command
     // output even though the client never sent v1's terminal capability.
     shadowTerminals: state.capabilities.terminalOutput || v2 !== undefined,
@@ -463,9 +493,19 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
   });
   wireApprovals(state, bridge, session);
   wireQuestions(state, bridge, session);
-  const entry: SessionEntry = { session, bridge, titled: false, titleLock: Promise.resolve() };
-  state.sessions.set(session.id, entry);
-  return entry;
+  const created: SessionEntry = {
+    session,
+    bridge,
+    titled: false,
+    autoTitleAttempted: false,
+    autoTitlePending: false,
+    autoTitleEnabled: true,
+    titleGeneration: 0,
+    titleLock: Promise.resolve(),
+  };
+  entry = created;
+  state.sessions.set(session.id, created);
+  return created;
 }
 
 /**
@@ -515,8 +555,12 @@ async function loadSession(state: AgentState, params: LoadSessionRequest): Promi
   keepExistingTitle(entry);
   const records = (session.getResumeState()?.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
   // `/title` generates from the session's own prompt, which a restored session
-  // no longer has in memory: the replay carries it.
-  entry.firstUserText ??= firstUserText(records);
+  // no longer has in memory: the replay carries it. Normalized here so every
+  // later generator call can trust `firstUserText` as already preprocessed.
+  if (entry.firstUserText === undefined) {
+    const restored = firstUserText(records);
+    if (restored !== undefined) entry.firstUserText = preprocessPrompt(restored);
+  }
   for (const notification of projectReplay(params.sessionId, records)) {
     await entry.bridge.post(notification);
   }
@@ -584,6 +628,7 @@ export async function deleteSession(
 ): Promise<DeleteSessionResponse> {
   const entry = state.sessions.get(params.sessionId);
   if (entry !== undefined) {
+    stopTitleGeneration(entry);
     await entry.bridge.dispose();
     state.sessions.delete(params.sessionId);
   }
@@ -599,6 +644,7 @@ export async function deleteSession(
 export async function closeSession(state: AgentState, params: CloseSessionRequest): Promise<CloseSessionResponse> {
   const entry = state.sessions.get(params.sessionId);
   if (entry !== undefined) {
+    stopTitleGeneration(entry);
     await entry.bridge.dispose();
     state.sessions.delete(params.sessionId);
   }
@@ -614,6 +660,9 @@ export async function forkSession(state: AgentState, params: ForkSessionRequest)
   const forked = await harness.forkSession({ id: params.sessionId });
   if (bootstrap !== undefined) state.mcpBootstrap.set(forked.id, bootstrap);
   const entry = await registerSession(state, forked);
+  // A fork starts with the parent's conversation; it is not a new blank
+  // session, so its next prompt does not earn an automatic title.
+  keepExistingTitle(entry);
   scheduleSurfaceUpdates(entry);
   log.info('acp: session forked', { from: params.sessionId, to: forked.id });
   void notifyListChange(state, forked.id);
@@ -811,8 +860,9 @@ export async function setTitleRequest(
   const harness = await harnessOf(state);
   await withTitleLock(entry, async () => {
     await harness.renameSession({ id: params.sessionId, title });
-    // A title the user chose is final: the generated one never overwrites it.
-    entry.titled = true;
+    // A title the user chose is final: cancel a generation still in flight and
+    // never let a later one overwrite it.
+    markUserTitle(entry);
   });
   log.info('acp: session title set', { sessionId: params.sessionId, title });
   void notifyListChange(state, params.sessionId);
@@ -829,7 +879,7 @@ export async function renameRequest(
   const harness = await harnessOf(state);
   await withTitleLock(entry, async () => {
     await harness.renameSession({ id: params.sessionId, title: params.title });
-    entry.titled = true;
+    markUserTitle(entry);
   });
   log.info('acp: session renamed', { sessionId: params.sessionId, title: params.title });
   void notifyListChange(state, params.sessionId);
@@ -851,6 +901,9 @@ export async function rewindRequest(
   if (count > 0) {
     await entry.session.undoHistory(count);
     entry.bridge.truncateUserMessages(index);
+    // The first prompt may be one of the dropped messages; `/title` then reads
+    // the current history instead of generating from text that is gone.
+    entry.firstUserText = undefined;
   }
   log.info('acp: session rewound', { sessionId: params.sessionId, cursorId: params.cursorId, count });
   return { rewound: true };
@@ -1057,12 +1110,16 @@ export async function prompt(
     setTitle: async (title: string) => {
       await withTitleLock(entry, async () => {
         await runtime.harness.renameSession({ id: entry.session.id, title });
-        entry.titled = true;
+        markUserTitle(entry);
       });
     },
     generateTitle: () => generateSessionTitle(state, entry),
   };
   let parts: readonly PromptPart[] = built.parts;
+  // What the first prompt asks for, in the user's own words: the raw text for
+  // a plain prompt, the submitted task for a command, undefined for a command
+  // that only answers in the transcript (`/status`, `/title`, ...).
+  let titlePrompt: string | undefined = built.text.length === 0 ? undefined : built.text;
   const slash = built.text.length === 0 ? null : parseSlashCommand(built.text);
   if (slash !== null) {
     let reply;
@@ -1079,29 +1136,46 @@ export async function prompt(
     }
     if (reply !== null) {
       if (reply.text !== undefined) await entry.bridge.note(reply.text);
+      titlePrompt = undefined;
       if (reply.goal !== undefined) {
         // The objective is the goal's first turn (the engine adopts the live turn
         // as the goal's starter), and the goal then drives the turns that follow.
         // One run carries them all, so the prompt stays open until the goal stops
         // being active: the client shows the agent as working and keeps its stop
         // control instead of going idle between continuations.
-        const stopReason = await entry.bridge.prompt(
-          [{ type: 'text', text: reply.goal }],
-          undefined,
-          { goal: true },
-        );
-        return { stopReason };
+        rememberPrompt(entry, reply.goal);
+        const armed = beginAutoTitle(entry, reply.goal);
+        const run = entry.bridge.prompt([{ type: 'text', text: reply.goal }], undefined, {
+          goal: true,
+          ...(armed ? { onFirstTurnText: (text: string) => finishAutoTitle(state, entry, text) } : {}),
+        });
+        try {
+          const stopReason = await run;
+          return { stopReason };
+        } finally {
+          // No completed first turn (cancelled/failed): title from the prompt alone.
+          if (armed) finishAutoTitle(state, entry, undefined);
+        }
       }
       if (reply.prompt === undefined) return { stopReason: 'end_turn' };
       parts = [{ type: 'text', text: reply.prompt }];
+      titlePrompt = reply.prompt;
     } else {
       const plugins = await pluginSlashCommands(entry.session);
       const body = plugins.bodies.get(slash.name);
       if (body !== undefined) {
         parts = [{ type: 'text', text: expandPluginBody(body, slash.args) }];
       }
+      // A skill or plugin command (or an unknown name, which is plain text)
+      // still submits a turn; the typed command is its closest title.
+      titlePrompt = built.text;
     }
   }
+  // Show the fallback now; the one model call waits for the first turn's end.
+  // A command that only answered in the transcript has returned already; what
+  // is left is a turn about to start, with text or images only.
+  if (titlePrompt !== undefined) rememberPrompt(entry, titlePrompt);
+  const armed = beginAutoTitle(entry, titlePrompt);
   // A prompt that arrives while a run is live is steered into it instead of
   // being rejected; the running turn's own updates carry the answer.
   if (entry.bridge.isBusy()) {
@@ -1112,12 +1186,17 @@ export async function prompt(
     await entry.bridge.note('Message steered behind the running turn.');
     const onSteerAbort = (): void => entry.bridge.cancel();
     signal.addEventListener('abort', onSteerAbort, { once: true });
+    const run = entry.bridge.steerAsRun(parts, {
+      ...(armed ? { onFirstTurnText: (text: string) => finishAutoTitle(state, entry, text) } : {}),
+    });
     try {
-      const stopReason = await entry.bridge.steerAsRun(parts);
+      const stopReason = await run;
       if (stopReason === 'end_turn') void entry.bridge.emitUsage();
       return { stopReason };
     } finally {
       signal.removeEventListener('abort', onSteerAbort);
+      // No completed first turn: title from the prompt alone.
+      if (armed) finishAutoTitle(state, entry, undefined);
     }
   }
   const skill = built.text.length === 0 ? undefined : await matchSkill(entry.session, built.text);
@@ -1127,16 +1206,11 @@ export async function prompt(
     entry.bridge.cancel();
   };
   signal.addEventListener('abort', onAbort, { once: true });
-  if (entry.firstUserText === undefined) {
-    const text = parts
-      .filter((part) => part.type === 'text')
-      .map((part) => part.text)
-      .join('\n')
-      .trim();
-    if (text.length > 0) entry.firstUserText = text;
-  }
+  const run = entry.bridge.prompt(parts, skill, {
+    ...(armed ? { onFirstTurnText: (text: string) => finishAutoTitle(state, entry, text) } : {}),
+  });
   try {
-    const stopReason = await entry.bridge.prompt(parts, skill);
+    const stopReason = await run;
     if (stopReason === 'end_turn') {
       void entry.bridge.emitUsage();
       void notifyListChange(state, entry.session.id);
@@ -1146,6 +1220,8 @@ export async function prompt(
     throw RequestError.invalidRequest(undefined, error instanceof Error ? error.message : String(error));
   } finally {
     signal.removeEventListener('abort', onAbort);
+    // The completed turn already started the call; otherwise use the prompt.
+    if (armed) finishAutoTitle(state, entry, undefined);
   }
 }
 
@@ -1172,44 +1248,198 @@ async function matchSkill(
 }
 
 /**
- * A session restored from disk already has a title, and it is the title of the
- * conversation as a whole — not of the message the user happens to send next.
- * Marking the entry titled keeps the first prompt of a restored session from
- * renaming it. A restored session that only carries the engine's prompt-derived
- * placeholder (`displayTitle` says so) is untitled for us: a first turn that was
- * cancelled or failed never got a real one, and the next completed turn earns it.
+ * A session restored from disk or forked from another already has the
+ * conversation's title; its next prompt must not rename it. Marking the entry
+ * as attempted also keeps a title-less restored session from being titled on
+ * its next turn: automatic titles belong to new sessions only.
  */
 function keepExistingTitle(entry: SessionEntry): void {
+  entry.autoTitleAttempted = true;
+  entry.autoTitlePending = false;
   if (displayTitle(entry.session.summary) !== undefined) entry.titled = true;
 }
+
+/** Keep the first real prompt for a later explicit `/title`. */
+function rememberPrompt(entry: SessionEntry, text: string): void {
+  if (entry.firstUserText !== undefined) return;
+  const cleaned = preprocessPrompt(text);
+  if (cleaned.length > 0) entry.firstUserText = cleaned;
+}
+
 /**
- * Generate a title that summarizes this session, with the model the session is
- * using. Manual only: nothing titles a thread behind the user's back, and the
- * result reaches the client the same way any rename does — `session.meta.updated`
- * from the engine, forwarded as `session_info_update`.
- *
- * The engine's own generator answers first, with its `digest` source — the
- * whole conversation, not the first prompt: for a signed-in Kimi account it
- * runs on the managed model, and it is the one that keeps working when the
- * session's model has no endpoint the adapter can call. Custom providers get
- * `provider_unavailable` there, so the session's own model is asked directly,
- * with a digest the adapter reads from the session's own history.
+ * Stop any automatic generation for this entry without setting a title:
+ * closing or deleting a session must not let a late answer rename it.
+ */
+function stopTitleGeneration(entry: SessionEntry): void {
+  entry.autoTitleAttempted = true;
+  entry.autoTitlePending = false;
+  entry.titleGeneration += 1;
+  entry.titleAbort?.abort();
+  entry.titleAbort = undefined;
+}
+
+/**
+ * A title the user chose is final: cancel any generation still in flight and
+ * bump the generation id so one that already has an answer cannot apply it.
+ */
+function markUserTitle(entry: SessionEntry): void {
+  stopTitleGeneration(entry);
+  entry.titled = true;
+}
+
+/**
+ * The engine's own title generator: the one route to the managed OAuth model,
+ * whose token lives in the engine's session. `first_turn` is the engine's
+ * user+answer excerpt, used when the adapter has the first turn's answer;
+ * otherwise `user_prompts` asks for the prompts alone. One completion either
+ * way, on the session's model; `generateTitle` picks it only for that model.
+ */
+function engineTitleGenerator(
+  harness: KimiHarness,
+  sessionId: string,
+): (force: boolean, withAssistant: boolean) => Promise<string | undefined> {
+  return (force, withAssistant) =>
+    harness.generateSessionTitle({
+      id: sessionId,
+      source: withAssistant ? 'first_turn' : 'user_prompts',
+      // A user's explicit `/title` regenerates over an existing title; the
+      // automatic path leaves a custom/generated title alone.
+      ...(force ? { force: true } : {}),
+    });
+}
+
+/**
+ * Show the fallback at the first prompt and arm the session's one title call
+ * for the end of the first turn. No model call happens here; a prompt with no
+ * text (images only) freezes automatic titling instead.
+ */
+function beginAutoTitle(entry: SessionEntry, promptText: string | undefined): boolean {
+  if (entry.autoTitleAttempted || entry.titled) return false;
+  entry.autoTitleAttempted = true;
+  if (!entry.autoTitleEnabled || promptText === undefined) return false;
+  // `rememberPrompt` already normalized the live first prompt; only a caller
+  // that skipped it pays for preprocessing here.
+  const prompt = entry.firstUserText ?? preprocessPrompt(promptText);
+  if (prompt.length === 0) return false;
+  const fallback = fallbackTitle(prompt);
+  if (fallback !== undefined) void entry.bridge.publishSessionInfo(fallback);
+  entry.autoTitlePending = true;
+  return true;
+}
+
+/**
+ * Spend the one automatic title call once the first turn has settled. The
+ * first turn's final answer is passed when it completed; a cancelled or
+ * failed turn (or one whose callback never fired) falls back to the first
+ * prompt alone. The pending flag makes the call happen at most once.
+ */
+function finishAutoTitle(state: AgentState, entry: SessionEntry, assistantText: string | undefined): void {
+  if (!entry.autoTitlePending || entry.titled) return;
+  entry.autoTitlePending = false;
+  const prompt = entry.firstUserText;
+  if (prompt === undefined) return;
+  void runAutoTitle(state, entry, prompt, assistantText);
+}
+
+/** The single background title request, started after the first turn. */
+function runAutoTitle(
+  state: AgentState,
+  entry: SessionEntry,
+  prompt: string,
+  assistantText: string | undefined,
+): void {
+  const fallback = fallbackTitle(prompt);
+  const generation = ++entry.titleGeneration;
+  const controller = new AbortController();
+  entry.titleAbort = controller;
+  const stale = (): boolean =>
+    controller.signal.aborted || entry.titled || entry.titleGeneration !== generation;
+  void (async () => {
+    try {
+      const harness = await harnessOf(state);
+      const config = await harness.getConfig();
+      const settings = readTitleSettings(harness.configPath);
+      if (stale() || !resolveTitleConfig(config, settings).enabled) return;
+      const status = await entry.session.getStatus().catch(() => undefined);
+      const title = await generateTitle({
+        config,
+        settings,
+        sessionModel: status?.model,
+        prompt,
+        normalized: true,
+        assistant: assistantText,
+        fallback,
+        signal: controller.signal,
+        managed: engineTitleGenerator(harness, entry.session.id),
+      });
+      if (title === undefined || stale()) return;
+      await applyGeneratedTitle(state, entry, generation, title, harness);
+    } catch (error) {
+      log.warn('acp: automatic title failed', {
+        sessionId: entry.session.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (entry.titleAbort === controller) entry.titleAbort = undefined;
+    }
+  })();
+}
+
+/** Persist a generated title under the title lock, unless it went stale. */
+async function applyGeneratedTitle(
+  state: AgentState,
+  entry: SessionEntry,
+  generation: number,
+  title: string,
+  harness: KimiHarness,
+): Promise<void> {
+  let applied = false;
+  await withTitleLock(entry, async () => {
+    if (entry.titleGeneration !== generation || entry.titled) return;
+    await harness.renameSession({ id: entry.session.id, title });
+    entry.titled = true;
+    applied = true;
+  });
+  if (!applied) return;
+  log.info('acp: session title generated', { sessionId: entry.session.id, title });
+  // The engine's `session.meta.updated` is what reaches the client as
+  // `session_info_update`; AIR's list subscriptions need the new row too.
+  void notifyListChange(state, entry.session.id);
+}
+
+/**
+ * Generate a title on explicit request (`/title` with no argument) from the
+ * session's first prompt. This is the same one-call generator as the
+ * automatic path; `force` ignores the automatic-titles switch because the
+ * user asked for it.
  */
 export async function generateSessionTitle(
   state: AgentState,
   entry: SessionEntry,
 ): Promise<string | undefined> {
+  let prompt = entry.firstUserText;
+  if (prompt === undefined) {
+    // A resumed session has no replay in memory; its stored history still
+    // carries the first prompt, and reading it costs nothing.
+    const context = await entry.session.getContext().catch(() => undefined);
+    prompt = context === undefined ? undefined : firstTypedPrompt(context.history);
+    if (prompt !== undefined) entry.firstUserText = preprocessPrompt(prompt);
+  }
+  if (prompt === undefined) return undefined;
   const harness = await harnessOf(state);
-  const engineTitle = await harness
-    .generateSessionTitle({ id: entry.session.id, source: 'digest' })
-    .catch(() => undefined);
-  if (engineTitle !== undefined) return engineTitle;
-  const context = await entry.session.getContext().catch(() => undefined);
-  const digest = context === undefined ? undefined : conversationDigest(context.history);
-  if (digest === undefined) return undefined;
   const config = await harness.getConfig();
+  const settings = readTitleSettings(harness.configPath);
   const status = await entry.session.getStatus().catch(() => undefined);
-  return generateTitle(config, status?.model, digest);
+  return generateTitle({
+    config,
+    settings,
+    sessionModel: status?.model,
+    prompt,
+    normalized: true,
+    fallback: fallbackTitle(prompt),
+    force: true,
+    managed: engineTitleGenerator(harness, entry.session.id),
+  });
 }
 export function cancel(state: AgentState, params: CancelNotification): void {
   state.sessions.get(params.sessionId)?.bridge.cancel();
@@ -1247,7 +1477,10 @@ async function closeMcpBootstrap(state: AgentState, sessionId: string): Promise<
 }
 
 export async function close(state: AgentState): Promise<void> {
-  for (const entry of state.sessions.values()) await entry.bridge.dispose();
+  for (const entry of state.sessions.values()) {
+    stopTitleGeneration(entry);
+    await entry.bridge.dispose();
+  }
   state.sessions.clear();
   await Promise.all([...state.mcpBootstrap.values()].map((bootstrap) => bootstrap.close().catch(() => undefined)));
   state.mcpBootstrap.clear();
