@@ -90,19 +90,11 @@ interface Run {
   skipTurnId?: number;
 }
 
-/** A run whose turn ended while background work it started still runs. */
-interface DeferredSettlement {
+/** A goal run between its turns: it settles when the goal stops. */
+interface GoalHold {
   readonly run: Run;
   readonly reason: StopReason;
 }
-
-/**
- * How long a settled turn waits for the turn the engine starts to report a
- * finished background task. The engine launches it as soon as the task ends
- * (`turn.prompt` with a `task` origin), so this only covers the scheduling gap;
- * longer and a dropped notification would leave the client composing forever.
- */
-const TASK_FOLLOW_UP_GRACE_MS = 1_000;
 
 /** The `session.meta.updated` patch fields that tell a real title from a placeholder. */
 interface TitlePatch {
@@ -187,8 +179,6 @@ export interface SessionBridgeOptions {
   readonly subagents?: boolean;
   /** The session's working directory, reported for a child that inherits it. */
   readonly cwd?: string;
-  /** Grace before a finished task's continuation turn is expected (tests shrink it). */
-  readonly followUpGraceMs?: number;
   /**
    * The engine reported a title the user set — including one set by another
    * client. It is final, so automatic title generation must stand down.
@@ -226,13 +216,10 @@ export class SessionBridge {
   private activeTurnId: number | undefined;
   /** Assistant text of the turn in progress, for the first-turn title context. */
   private turnAssistantText = '';
-  /** Background tasks this run started and the client is still waiting on. */
-  private readonly heldTasks = new Set<string>();
-  /** Tool calls launched with `run_in_background`: the model returned control. */
-  private readonly backgroundCalls = new Set<string>();
-  /** A turn ended while held tasks run; settle once they are gone. */
-  private deferred: DeferredSettlement | undefined;
-  private deferredTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Main-agent processes/subagents still running: cancel/close can stop them. */
+  private readonly backgroundTasks = new Set<string>();
+  /** A goal run between its turns: it settles when the goal stops, not at a turn end. */
+  private goalHold: GoalHold | undefined;
   /**
    * Prompt ids of runs cancelled before their turn ran. The engine cannot
    * cancel a prompt with no active turn and keeps going with a queued user
@@ -285,6 +272,15 @@ export class SessionBridge {
       (this.run !== undefined && !this.run.settled) ||
       this.queuedRuns.some((run) => !run.settled)
     );
+  }
+
+  /**
+   * True while any main-agent turn is running, owned or not. A background
+   * task's result turn has no run, but a new prompt must still be steered
+   * instead of submitted concurrently.
+   */
+  hasLiveTurn(): boolean {
+    return this.turnActive;
   }
 
   /**
@@ -362,9 +358,9 @@ export class SessionBridge {
    */
   private yieldHoldToQueued(originKind: string | undefined): void {
     if (originKind !== undefined && originKind !== 'user') return;
-    const deferred = this.deferred;
-    if (deferred === undefined || !this.hasQueuedRun()) return;
-    this.settle(deferred.run, deferred.reason);
+    const hold = this.goalHold;
+    if (hold === undefined || !this.hasQueuedRun()) return;
+    this.settle(hold.run, hold.reason);
   }
 
   /** Hand the session to the first steered prompt once no run owns it. */
@@ -560,8 +556,8 @@ export class SessionBridge {
 
   /**
    * Ask the engine to stop the run. The turn's `cancelled` outcome settles it;
-   * a run that is only waiting on its own background work has no turn left to
-   * cancel, so it stops the tasks it is waiting on and settles here.
+   * a goal held between turns settles here. Cancel also stops every background
+   * task the session started, including one whose prompt already settled.
    */
   cancel(): void {
     // A goal keeps relaunching continuations: cancel means stop it, not just
@@ -574,11 +570,12 @@ export class SessionBridge {
     void this.options.session.cancel().catch((error: unknown) => {
       log.warn('acp: cancel failed', { sessionId: this.sessionId, error: describe(error) });
     });
-    for (const taskId of this.heldTasks) this.stopTask(taskId);
-    this.heldTasks.clear();
-    const deferred = this.deferred;
-    this.clearDeferred();
-    if (deferred !== undefined && !deferred.run.settled) this.settle(deferred.run, 'cancelled');
+    // Session-level, because a prompt settles at its turn end while the
+    // command it backgrounded keeps running. Cancel must still stop it.
+    for (const taskId of this.backgroundTasks) this.stopTask(taskId);
+    const goalHold = this.goalHold;
+    this.goalHold = undefined;
+    if (goalHold !== undefined && !goalHold.run.settled) this.settle(goalHold.run, 'cancelled');
     // A cancel every live turn answers itself (`turn.ended` cancelled). A run
     // with no turn behind it has no such event: one waiting for the steered
     // turn the engine just cancelled, or a prompt still being submitted. Left
@@ -627,8 +624,9 @@ export class SessionBridge {
     this.assistant.flushNow();
     this.thought.flushNow();
     await this.outbox.drain();
-    this.clearDeferred();
-    this.heldTasks.clear();
+    for (const taskId of this.backgroundTasks) this.stopTask(taskId);
+    this.backgroundTasks.clear();
+    this.goalHold = undefined;
     this.cancelledPrompts.clear();
     this.cancelledRunAwaitingId = undefined;
     this.unownedTurnsAwaitingId.clear();
@@ -691,9 +689,6 @@ export class SessionBridge {
         this.turnActive = true;
         this.activeTurnId = event.turnId;
         this.turnAssistantText = '';
-        // A turn that started after a task ended owns the next stretch of work;
-        // the grace timer must not settle the run behind its back.
-        this.cancelDeferredTimer();
         // A turn nobody owns, for a prompt whose run the cancel already
         // answered: the engine could not stop it (no active turn at the time,
         // or a queued user prompt it keeps for after the cancel), so stop it now.
@@ -737,12 +732,6 @@ export class SessionBridge {
         if (event.display?.kind === 'todo_list') {
           const plan = planNotification(this.options.sessionId, event.display.items);
           if (plan !== null) void this.outbox.push(plan);
-        }
-        // `run_in_background` is the model handing the client back its turn
-        // (a servers/watchers case): that task must not hold the run open.
-        const args = event.args as { readonly run_in_background?: unknown } | null | undefined;
-        if (typeof args === 'object' && args !== null && args.run_in_background === true) {
-          this.backgroundCalls.add(event.toolCallId);
         }
         this.toolCalls.started(event);
         this.lastEntity = { type: 'tool_call', toolCallId: acpToolCallId(event.turnId, event.toolCallId) };
@@ -810,7 +799,7 @@ export class SessionBridge {
         // they belong to waits for the goal itself.
         const reason = turnStopReason(event.reason, event.error);
         if (run.goal === true && reason !== 'cancelled') {
-          this.deferred = { run, reason };
+          this.goalHold = { run, reason };
           return;
         }
         this.settle(run, reason);
@@ -844,6 +833,10 @@ export class SessionBridge {
           });
           return;
         }
+        // This path reports the prompt instead of a turn end; the turn is
+        // over, so a later steer must not see it as still running.
+        this.turnActive = false;
+        this.activeTurnId = undefined;
         this.settle(run, turnStopReason(event.reason ?? 'completed', undefined));
         return;
       }
@@ -852,6 +845,8 @@ export class SessionBridge {
         if (run === undefined || run.settled) return;
         const promptId = (event as { readonly promptId?: unknown }).promptId;
         if (typeof promptId === 'string' && promptId !== run.promptId) return;
+        this.turnActive = false;
+        this.activeTurnId = undefined;
         this.settle(run, 'cancelled');
         return;
       }
@@ -962,7 +957,9 @@ export class SessionBridge {
       }
       case 'event.session.status_changed': {
         const run = this.run;
-        if (event.status === 'idle' && run !== undefined && !run.settled && this.heldTasks.size === 0) {
+        // A goal run is idle between its turns; only goal.updated or a cancel
+        // may settle it. Other runs have no reason to outlive an idle status.
+        if (event.status === 'idle' && run !== undefined && !run.settled && run.goal !== true) {
           this.settle(run, 'end_turn');
         }
         return;
@@ -973,14 +970,13 @@ export class SessionBridge {
   }
 
   /**
-   * The hold (deferred settlement and the tasks it waits on) belongs to the
-   * live run only; a queued run that settles must not drop it.
+   * Drop the live run's goal hold, but keep the session-level background-task
+   * set: those tasks outlive the prompt and remain cancellable.
    */
   private release(run: Run): void {
     if (this.run !== run) return;
     this.run = undefined;
-    this.clearDeferred();
-    this.heldTasks.clear();
+    this.goalHold = undefined;
   }
 
   /**
@@ -1000,15 +996,9 @@ export class SessionBridge {
   }
 
   /**
-   * A tool call outlived its turn as a background task (`background.task.*`).
-   *
-   * `background.task.started` is the engine's own statement that the work
-   * continues after the tool call returned: either the model asked for it
-   * (`run_in_background`, so it deliberately gave the turn back) or the
-   * command hit its timeout and was moved to background instead of being
-   * killed. The second is still the user's work, and the engine opens a new
-   * turn when it finishes — so the run stays live, and the client keeps
-   * composing instead of showing an answered prompt over running output.
+   * A main-agent background task started or ended. These tasks outlive the
+   * prompt that started them, so they are tracked for the session, not the run:
+   * cancel and close must be able to stop a build that is still going.
    */
   private handleBackgroundTask(event: Event): void {
     const agentId = (event as { readonly agentId?: unknown }).agentId;
@@ -1017,58 +1007,16 @@ export class SessionBridge {
     if (info === undefined) return;
     const taskId = typeof info.taskId === 'string' ? info.taskId : undefined;
     if (taskId === undefined) return;
-    const parent = typeof info.parentToolCallId === 'string' ? info.parentToolCallId : undefined;
     if ((event.type as string) === 'background.task.started') {
-      const run = this.run;
-      if (run === undefined || run.settled) return;
       // Questions and other bookkeeping tasks are answered inside a live turn.
       if (info.kind !== 'process' && info.kind !== 'agent') return;
-      if (parent !== undefined && this.backgroundCalls.has(parent)) return;
-      this.heldTasks.add(taskId);
-      // New work after a deferred turn end: the grace timer must not fire.
-      this.cancelDeferredTimer();
+      this.backgroundTasks.add(taskId);
       return;
     }
-    this.heldTasks.delete(taskId);
-    if (parent !== undefined) this.backgroundCalls.delete(parent);
-    this.settleWhenTasksDone();
+    this.backgroundTasks.delete(taskId);
   }
 
-  /** The last held task ended: settle, unless its continuation turn is coming. */
-  private settleWhenTasksDone(): void {
-    const deferred = this.deferred;
-    if (deferred === undefined) return;
-    if (deferred.run.settled || this.run !== deferred.run) {
-      this.clearDeferred();
-      return;
-    }
-    if (this.heldTasks.size > 0 || this.turnActive || this.deferredTimer !== undefined) return;
-    const grace = this.options.followUpGraceMs ?? TASK_FOLLOW_UP_GRACE_MS;
-    this.deferredTimer = setTimeout(() => {
-      this.deferredTimer = undefined;
-      const pending = this.deferred;
-      this.deferred = undefined;
-      if (pending === undefined || pending.run.settled || this.run !== pending.run) return;
-      // A turn that started meanwhile owns the end; `turn.ended` settles it.
-      if (this.heldTasks.size > 0 || this.turnActive) return;
-      this.settle(pending.run, pending.reason);
-      this.promoteQueued();
-    }, grace);
-    this.deferredTimer.unref?.();
-  }
-
-  private clearDeferred(): void {
-    this.deferred = undefined;
-    this.cancelDeferredTimer();
-  }
-
-  private cancelDeferredTimer(): void {
-    if (this.deferredTimer === undefined) return;
-    clearTimeout(this.deferredTimer);
-    this.deferredTimer = undefined;
-  }
-
-  /** Stop a task the cancelled run was waiting on. Detached work has no turn to cancel. */
+  /** Stop one task the session started. Detached work has no turn to cancel. */
   private stopTask(taskId: string): void {
     void this.options.session.stopBackgroundTask(taskId).catch((error: unknown) => {
       log.warn('acp: failed to stop a background task', {

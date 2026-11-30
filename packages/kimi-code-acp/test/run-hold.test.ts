@@ -8,10 +8,9 @@ import { SessionBridge, type SessionBridgeOptions } from '../src/session';
  * The run model around background work (ADR 0001, Decision 2).
  *
  * A foreground command that hits its timeout is moved to the background
- * instead of being killed; the engine then opens a turn nobody prompted to
- * report the result. The client must stay composing across that gap — the
- * user's command is still running — and must not stay composing when the
- * model asked for a background task in the first place.
+ * instead of being killed. The prompt settles at that turn's end, so the
+ * client can send; the task keeps running and reports later in an engine turn.
+ * Cancel and close still stop the session's background tasks.
  */
 
 type Listener = (event: Event) => void;
@@ -56,7 +55,7 @@ function fakeSession() {
   };
 }
 
-function bridgeWith(graceMs = 5, sessionOverrides: Record<string, unknown> = {}) {
+function bridgeWith(sessionOverrides: Record<string, unknown> = {}) {
   const fake = fakeSession();
   Object.assign(fake.session, sessionOverrides);
   const notifications: Array<Record<string, unknown>> = [];
@@ -64,7 +63,6 @@ function bridgeWith(graceMs = 5, sessionOverrides: Record<string, unknown> = {})
     sessionId: 'session_test',
     session: fake.session as unknown as KimiSession,
     shadowTerminals: false,
-    followUpGraceMs: graceMs,
     send: (notification) => {
       notifications.push(notification as unknown as Record<string, unknown>);
     },
@@ -155,7 +153,7 @@ describe('a run and the background work its turn started', () => {
   });
 
   it('does not reopen a settled run when the task ends', async () => {
-    const { bridge, emit } = bridgeWith(5);
+    const { bridge, emit } = bridgeWith();
     const command = foregroundCommand();
     const state = observe(bridge.prompt('do it') as Promise<string>);
     emit(turnStarted());
@@ -171,7 +169,7 @@ describe('a run and the background work its turn started', () => {
   });
 
   it('lets the result turn of a finished task run unowned', async () => {
-    const { bridge, emit } = bridgeWith(20);
+    const { bridge, emit } = bridgeWith();
     const command = foregroundCommand();
     const state = observe(bridge.prompt('do it') as Promise<string>);
     emit(turnStarted());
@@ -285,7 +283,7 @@ describe('a run and the background work its turn started', () => {
   });
 
   it('a steered prompt that fails to submit leaves the settled run alone', async () => {
-    const { bridge, emit } = bridgeWith(5, { steer: () => Promise.reject(new Error('session closed')) });
+    const { bridge, emit } = bridgeWith({ steer: () => Promise.reject(new Error('session closed')) });
     const command = foregroundCommand();
     const first = observe(bridge.prompt('do it') as Promise<string>);
     emit(turnStarted());
@@ -340,7 +338,7 @@ describe('a run and the background work its turn started', () => {
 
   it('decides a turn that started before the cancelled run\'s id was known', async () => {
     let accept!: (value: { promptId: string }) => void;
-    const { bridge, emit, calls } = bridgeWith(5, {
+    const { bridge, emit, calls } = bridgeWith({
       prompt: () =>
         new Promise<{ promptId: string }>((resolve) => {
           accept = resolve;
@@ -383,7 +381,7 @@ describe('a run and the background work its turn started', () => {
 
   it('does not treat a turn of a run that merely finished as an orphan', async () => {
     let accept!: (value: { promptId: string }) => void;
-    const { bridge, emit, calls } = bridgeWith(5, {
+    const { bridge, emit, calls } = bridgeWith({
       prompt: () =>
         new Promise<{ promptId: string }>((resolve) => {
           accept = resolve;
@@ -405,7 +403,7 @@ describe('a run and the background work its turn started', () => {
 
   it('keeps every turn that starts while the cancelled id is unknown, and stops the right one', async () => {
     let accept!: (value: { promptId: string }) => void;
-    const { bridge, emit, calls } = bridgeWith(5, {
+    const { bridge, emit, calls } = bridgeWith({
       prompt: () =>
         new Promise<{ promptId: string }>((resolve) => {
           accept = resolve;
@@ -542,6 +540,65 @@ describe('a run and the background work its turn started', () => {
     emit({ type: 'prompt.completed', agentId: 'main', promptId: 'prompt_1', reason: 'completed' });
     await sleep(5);
     expect(run.reason).toBe('end_turn');
+  });
+
+  it('stops a background task when cancel arrives after its prompt settled', async () => {
+    const { bridge, emit, calls } = bridgeWith();
+    const command = foregroundCommand();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit(command.taskStarted);
+    emit(turnEnded());
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
+
+    bridge.cancel();
+    await sleep(10);
+    expect(calls.stopped).toEqual(['call_1']);
+  });
+
+  it('does not settle a goal run when its background task ends', async () => {
+    const { bridge, emit } = bridgeWith();
+    const command = foregroundCommand();
+    const goal = observe(bridge.prompt('ship it', undefined, { goal: true }) as Promise<string>);
+    await sleep(5);
+    emit(turnStarted(1, { kind: 'user' }, 'prompt_1'));
+    emit(command.started);
+    emit(command.taskStarted);
+    emit(turnEnded(1));
+    await sleep(10);
+    expect(goal.reason).toBeUndefined();
+
+    emit(command.taskTerminated);
+    await sleep(20);
+    expect(goal.reason).toBeUndefined();
+
+    emit({
+      type: 'goal.updated',
+      agentId: 'main',
+      snapshot: {
+        goalId: 'g1',
+        status: 'complete',
+        objective: 'ship it',
+        turnsUsed: 1,
+        tokensUsed: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    });
+    await sleep(5);
+    expect(goal.reason).toBe('end_turn');
+  });
+
+  it('reports a live turn during an unowned result turn', async () => {
+    const { bridge, emit } = bridgeWith();
+    emit(turnStarted(1, { kind: 'task', taskId: 'call_1' }));
+    expect(bridge.hasLiveTurn()).toBe(true);
+    expect(bridge.isBusy()).toBe(false);
+    emit(turnEnded(1));
+    expect(bridge.hasLiveTurn()).toBe(false);
   });
 
 });

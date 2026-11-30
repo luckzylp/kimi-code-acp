@@ -1176,9 +1176,10 @@ export async function prompt(
   // is left is a turn about to start, with text or images only.
   if (titlePrompt !== undefined) rememberPrompt(entry, titlePrompt);
   const armed = beginAutoTitle(entry, titlePrompt);
-  // A prompt that arrives while a run is live is steered into it instead of
-  // being rejected; the running turn's own updates carry the answer.
-  if (entry.bridge.isBusy()) {
+  // A prompt that arrives while a turn is live is steered into it instead of
+  // being rejected; the running turn's own updates carry the answer. This
+  // includes an engine-started task-result turn with no owning run.
+  if (entry.bridge.hasLiveTurn() || entry.bridge.isBusy()) {
     // The engine queues the message, ends the running turn at the step boundary
     // and runs it as the next turn; this request owns that turn and settles with
     // its own outcome (never a placeholder), like a queued `session/prompt` in

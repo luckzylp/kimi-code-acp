@@ -235,7 +235,8 @@ verified end to end.** Present today:
    `end_turn` / `cancelled` / `refusal` mapped from the turn's reason. A command
    the turn moved to the background at its timeout keeps running but no longer
    holds the prompt: its result arrives as an engine turn with one note, and the
-   client can send meanwhile. Only a goal run outlives its turns.
+   client can send meanwhile. Only a goal run outlives its turns. Cancel and
+   close stop the session's background tasks even after their prompt settled.
 - coalesced `agent_message_chunk` / `agent_thought_chunk` streaming with one
   `messageId` per message, through a single ordered outbox
 - **tool cards**: title/kind/status, `rawInput`/`rawOutput`, diff content,

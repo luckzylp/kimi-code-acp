@@ -136,14 +136,15 @@ Rules:
    first, with the outcome of the turn it did have; the steered prompt's run
    owns the next turn. A queued run that fails to submit cannot drop the
    goal's hold.
-5. A cancelled turn settles without waiting for its tasks. `session/cancel` on a
-   run that is only waiting for those tasks has no live turn to cancel, so it
-   stops them (`session.stopBackgroundTask`) and settles `cancelled` itself.
-   The engine then reports the stopped task in a turn of its own — the same
-   `task.killed` notification the TUI gets for a user-initiated stop — which
-   the client sees as an engine turn with its note. A run with **no turn at
-   all** is settled the same way: a steered prompt waiting for the turn the
-   cancel just stopped, or a prompt still being submitted. No event would ever
+5. A cancelled turn settles without waiting for its tasks. Cancel stops every
+   main-agent background task the session started (`session.stopBackgroundTask`),
+   whether or not the prompt that launched it still owns a run; the prompt
+   settled at its turn end, but the build or test keeps going. The engine then
+   reports the stopped task in a turn of its own — the same `task.killed`
+   notification the TUI gets for a user-initiated stop — which the client sees
+   as an engine turn with its note. A run with **no turn at all** is settled the
+   same way: a steered prompt waiting for the turn the cancel just stopped, or
+   a prompt still being submitted. No event would ever
    answer those, and an unanswered `session/prompt` leaves the client's
    composer busy, so the session looks stopped. The engine cannot cancel a
    prompt with no active turn, and after a user cancel it still runs the next
@@ -162,7 +163,8 @@ Rules:
    boundary (reported `completed`) and runs the message as the **next turn**;
    the adapter keeps one run per request (FIFO), promotes the next queued run
    at `turn.ended`/`turn.prompt`, and each `session/prompt` settles with its
-   own turn's outcome (rule 4 covers the hold). This is the per-request settlement claude-code-acp gets
+   own turn's outcome (a held goal steps aside first, rule 4). This is the
+   per-request settlement claude-code-acp gets
    from its turn queue; an earlier revision returned a placeholder
    `end_turn` at once, which marked the message done while the engine was
    still working. `_session/steering` keeps its `injected` answer (the message

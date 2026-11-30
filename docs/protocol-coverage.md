@@ -127,8 +127,9 @@ for registry agents, or AIR moving to v2). Checklist:
   (2.8 runs a prompt as one turn). A command the engine moved to the background
   at its timeout keeps running, but it does not hold the prompt: its result
   arrives as an engine-started turn with one note, and the client can send
-  meanwhile. Only a goal run outlives its turns. Engine-started continuations
-  are separate turns and are introduced by a one-line note.
+  meanwhile. Only a goal run outlives its turns. Cancel and close stop the
+  session's background tasks even after the prompt settled. Engine-started
+  continuations are separate turns and are introduced by a one-line note.
 - **Tool card content**: a command card carries its display terminal and
   nothing else — `content` in a `tool_call_update` **replaces** the collection,
   so a text block sent later (streamed arguments, the result) would take the
