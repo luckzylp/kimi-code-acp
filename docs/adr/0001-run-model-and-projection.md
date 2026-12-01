@@ -65,7 +65,7 @@ SDK's public surface.
 
 ## Decision 1 — Own the adapter, built against a pinned upstream tag
 
-`kimi-acp` is a new repository. Its source is our own; it is compiled *inside*
+`kimi-code-acp` is a new repository. Its source is our own; it is compiled *inside*
 the upstream workspace:
 
 ```
@@ -262,7 +262,7 @@ Risks:
 - **MCP-over-ACP**: both forms are served. Declared servers (`mcpServers`)
   register as session-local engine servers; a client-hosted connection
   (`mcp/connect`) is tunnelled through a stdio proxy the engine spawns
-  (`kimi-acp mcp-bridge`), with `mcp/message` carrying MCP JSON-RPC both ways.
+  (`kimi-code-acp mcp-bridge`), with `mcp/message` carrying MCP JSON-RPC both ways.
 
 ## Alternatives rejected
 

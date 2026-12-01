@@ -60,7 +60,7 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 | `providers/list` | implemented | the engine's configured providers (read-only) |
 | `providers/set`, `providers/disable` | rejected | the engine exposes no safe provider mutation to an agent |
 | `auth/login`, `auth/logout` | implemented | device-code flow / logout |
-| `mcp/message` (+ `mcp/connect`, `mcp/disconnect`) | implemented | client-hosted MCP servers are tunnelled through the stdio bridge (`kimi-acp mcp-bridge`); declared stdio/HTTP/SSE servers work directly |
+| `mcp/message` (+ `mcp/connect`, `mcp/disconnect`) | implemented | client-hosted MCP servers are tunnelled through the stdio bridge (`kimi-code-acp mcp-bridge`); declared stdio/HTTP/SSE servers work directly |
 | `nes/*`, `document/*` | not advertised / ignored | editor features a chat agent does not use |
 | updates | translated | message chunks, `tool_call_update`, `terminal_update`, `terminal_output_chunk`, `plan_update`, commands/config/info/usage passthrough; unknown kinds dropped |
 
@@ -99,7 +99,7 @@ for registry agents, or AIR moving to v2). Checklist:
 | `elicitation/create` | implemented | form mode when advertised; a choice-style permission request otherwise |
 | `fs/read_text_file`, `fs/write_text_file` | not used | the engine reads and writes in-process (ADR Decision 3) |
 | `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | not used | command execution belongs to the engine; the client gets a display terminal through `_meta` (`terminal_info`, `terminal_output` or `terminal_output_delta`, `terminal_exit`) |
-| `mcp/connect`, `mcp/message`, `mcp/disconnect` | implemented | client-declared servers (`session/new.mcpServers`, stdio/HTTP/SSE) run as session-local engine servers; a client-hosted connection (`mcp/connect`) is bridged by `kimi-acp mcp-bridge`, a stdio proxy the engine spawns whose socket is tunnelled over `mcp/message` |
+| `mcp/connect`, `mcp/message`, `mcp/disconnect` | implemented | client-declared servers (`session/new.mcpServers`, stdio/HTTP/SSE) run as session-local engine servers; a client-hosted connection (`mcp/connect`) is bridged by `kimi-code-acp mcp-bridge`, a stdio proxy the engine spawns whose socket is tunnelled over `mcp/message` |
 
 ## Session updates
 
@@ -162,10 +162,12 @@ for registry agents, or AIR moving to v2). Checklist:
   A prompt with no text (images only), a provider failure and a failed
   validation all leave the
   fallback/untitled state and never retry. Restored and forked sessions are
-  never auto-titled. `auto_session_title = false` disables it; an adapter-only
-  `[title]` table can override `enabled`, choose `model` (a configured alias;
-  the session model otherwise), and set `max_input_bytes`, `max_output_tokens`
-  and `timeout_secs`. `/title` with no argument generates from the first prompt
+  never auto-titled. `auto_session_title = false` disables it; the
+  `KIMI_ACP_TITLE_ENABLED`, `KIMI_ACP_TITLE_MODEL`, `KIMI_ACP_TITLE_MAX_INPUT_BYTES`,
+  `KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS` and `KIMI_ACP_TITLE_TIMEOUT_SECS`
+  environment variables can override `enabled`, choose a model (a configured
+  alias; the session model otherwise), and set the budgets. The adapter never
+  writes the engine's config.toml. `/title` with no argument generates from the first prompt
   on request (even when automatic titles are off), `/title <text>` sets one
   outright, and `session/set_title` / `_session/rename` set one too. A user
   rename wins: it cancels an in-flight generation and bumps its generation id,

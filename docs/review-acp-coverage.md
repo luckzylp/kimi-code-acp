@@ -69,7 +69,7 @@
 
 | 方法 | 状态 | 核对要点 |
 |---|---|---|
-| `authenticate` | 🟡 | 终端 login 设备流（`kimi-acp login` 子命令）；需要网络与真实账号，仅测了未知方法路径 |
+| `authenticate` | 🟡 | 终端 login 设备流（`kimi-code-acp login` 子命令）；需要网络与真实账号，仅测了未知方法路径 |
 | `logout` | ✅ | 失败时返回可读原因（`-32600 logout failed: …`），不再 `-32603` |
 | `auth/status` | ❌ | claude-code-acp 有；Zed 1.29 未调用 |
 | `providers/list` | ✅（只读） | 读 `providers[*].type`（修复了之前读不存在的 `protocol` 字段、恒返回 openai 的 bug） |

@@ -2039,14 +2039,13 @@ test('a title the user sets wins over a generation still in flight', async () =>
   );
 });
 
-test('[title] enabled = false turns automatic titles off', async () => {
+test('KIMI_ACP_TITLE_ENABLED=false turns automatic titles off', async () => {
   await withAgent(
     {
       script: [{ kind: 'text', text: 'the answer' }],
       titleScript: [{ kind: 'text', text: 'Never Used' }],
       autoSessionTitle: true,
-      setupHome: (homeDir) =>
-        appendFileSync(join(homeDir, 'config.toml'), '\n[title]\nenabled = false\n', 'utf8'),
+      env: { KIMI_ACP_TITLE_ENABLED: 'false' },
     },
     async ({ agent, provider, workDir }) => {
       await boot(agent);
@@ -2063,7 +2062,7 @@ test('[title] enabled = false turns automatic titles off', async () => {
   );
 });
 
-test('a [title] model alias titles with the dedicated model', async () => {
+test('KIMI_ACP_TITLE_MODEL titles with the dedicated model', async () => {
   const titles = await startFakeProvider({
     script: [],
     titleScript: [{ kind: 'text', text: 'Dedicated Title' }],
@@ -2073,6 +2072,9 @@ test('a [title] model alias titles with the dedicated model', async () => {
       {
         script: [{ kind: 'text', text: 'the answer' }],
         autoSessionTitle: true,
+        // The adapter never writes config.toml: the engine's own provider and
+        // model alias are declared for the test home, the title settings ride
+        // the environment.
         setupHome: (homeDir) =>
           appendFileSync(
             join(homeDir, 'config.toml'),
@@ -2088,14 +2090,14 @@ test('a [title] model alias titles with the dedicated model', async () => {
               'model = "cheap-model"',
               'maxContextSize = 8192',
               '',
-              '[title]',
-              'model = "titler"',
-              'max_output_tokens = 24',
-              'max_input_bytes = 300',
-              '',
             ].join('\n'),
             'utf8',
           ),
+        env: {
+          KIMI_ACP_TITLE_MODEL: 'titler',
+          KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS: '24',
+          KIMI_ACP_TITLE_MAX_INPUT_BYTES: '300',
+        },
       },
       async ({ agent, provider, workDir }) => {
         await boot(agent);
@@ -2113,13 +2115,13 @@ test('a [title] model alias titles with the dedicated model', async () => {
         if (body.model !== 'cheap-model') throw new Error(`model: ${JSON.stringify(body.model)}`);
         if (body.max_tokens !== 24) throw new Error(`max_tokens: ${JSON.stringify(body.max_tokens)}`);
         const sent = String(body.messages?.[1]?.content ?? '');
-        // max_input_bytes bounds the first prompt; the assistant excerpt and
+        // KIMI_ACP_TITLE_MAX_INPUT_BYTES bounds the first prompt; the assistant excerpt and
         // the two labels travel on top of it.
         const assistantAt = sent.indexOf('\nassistant: ');
         if (assistantAt < 0) throw new Error(`the assistant context is missing: ${JSON.stringify(sent.slice(0, 60))}`);
         const firstPrompt = sent.slice('user: '.length, assistantAt);
         if (Buffer.byteLength(firstPrompt, 'utf8') > 300) {
-          throw new Error(`max_input_bytes ignored: ${Buffer.byteLength(firstPrompt, 'utf8')} bytes`);
+          throw new Error(`KIMI_ACP_TITLE_MAX_INPUT_BYTES ignored: ${Buffer.byteLength(firstPrompt, 'utf8')} bytes`);
         }
         if (!firstPrompt.startsWith('please fix the parser bug')) {
           throw new Error(`the head of the prompt was not kept: ${JSON.stringify(firstPrompt.slice(0, 60))}`);

@@ -1,4 +1,4 @@
-# kimi-acp
+# kimi-code-acp
 
 An independent [ACP](https://agentclientprotocol.com) agent for `@moonshot-ai/kimi-code`,
 built on the upstream SDK at a **pinned tag** — no patches and no fork of their `acp` mode.
@@ -50,7 +50,7 @@ KIMI_MODEL_API_KEY=sk-... \
 KIMI_MODEL_BASE_URL=https://api.example.com/v1 \
 KIMI_MODEL_PROVIDER_TYPE=openai \
 KIMI_MODEL_MAX_CONTEXT_SIZE=128000 \
-kimi-acp
+kimi-code-acp
 ```
 
 This overrides the configured default model for the whole process (the provider
@@ -80,17 +80,20 @@ A new session shows a fallback from its first prompt and is titled once, after
 the first turn ends, with the session's own model. The one request carries the
 first prompt (≤800 UTF-8 bytes) plus the final assistant text of that turn
 (≤300 characters); a cancelled or failed first turn falls back to the prompt
-alone. The adapter reads an optional `[title]` table that the engine itself
-ignores, so a cheaper model or a smaller budget needs no engine patch:
+alone. The title request is configured through environment variables, so the
+adapter never reads or writes the engine's `config.toml` for it:
 
-```toml
-[title]
-enabled = true                   # default: follows auto_session_title
-# model = "deepseek/deepseek-chat"  # a configured [models] alias
-max_input_bytes = 800
-max_output_tokens = 512          # a ceiling, not a spend — see below
-timeout_secs = 15
+```sh
+KIMI_ACP_TITLE_ENABLED=true                    # default: follows auto_session_title
+KIMI_ACP_TITLE_MODEL=deepseek/deepseek-chat    # optional; a configured [models] alias
+KIMI_ACP_TITLE_MAX_INPUT_BYTES=800
+KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS=512           # a ceiling, not a spend — see below
+KIMI_ACP_TITLE_TIMEOUT_SECS=15
 ```
+
+A malformed value is ignored and the default applies. The model alias must
+exist in the engine's own `config.toml` (`[models.<alias>]`), as for any
+session model; only the adapter's knobs live in the environment.
 
 The prompt asks for a **short, complete** title — ideally 28 characters or
 fewer, never more than 36, in the user's own language. It must state an action
@@ -104,7 +107,7 @@ models, which spend their first tokens thinking — a 32-token cap left deepseek
 returning an empty answer every time, so the default leaves room for a short
 reasoning pass. `/title <text>` sets a title outright; `/title` with no
 argument generates one from the first prompt on request.
-`auto_session_title = false` (or `[title] enabled = false`) turns only the
+`auto_session_title = false` (or `KIMI_ACP_TITLE_ENABLED=false`) turns only the
 automatic generation off.
 
 A signed-in Kimi account's managed model has no key the adapter could send, so
@@ -141,9 +144,9 @@ verified end to end.** Present today:
   engine's generator, since the adapter cannot send its token itself. The
   title is then frozen — later prompts never regenerate it — and a failure
   leaves the fallback in place. `auto_session_title = false` (or
-  `[title] enabled = false`) turns automatic titles off; `[title] model` can
-  name a cheaper model alias, and `[title] max_input_bytes`,
-  `max_output_tokens` and `timeout_secs` tune the call. `/title <text>` sets a
+  `KIMI_ACP_TITLE_ENABLED=false`) turns automatic titles off; `KIMI_ACP_TITLE_MODEL` can
+  name a cheaper model alias, and `KIMI_ACP_TITLE_MAX_INPUT_BYTES`,
+  `KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS` and `KIMI_ACP_TITLE_TIMEOUT_SECS` tune the call. `/title <text>` sets a
   title outright, `/title` with no argument generates one on request, and
   `session/set_title` / the AIR `_session/rename` behave the same; a title the
   user sets is final and cancels any generation still in flight. Restored and
@@ -158,7 +161,7 @@ verified end to end.** Present today:
   `resource_link` files read on the host and inlined, and embedded resources
 - **cancellation everywhere**: a run, and a permission dialog left open when the
   client cancels, both settle as `cancelled`
-- **login**: `kimi-acp login` runs the device-code flow in a terminal and is
+- **login**: `kimi-code-acp login` runs the device-code flow in a terminal and is
   advertised as ACP's `terminal` auth method, so a client can start it from its
   sign-in UI; `authenticate` / `logout` are handled too
 - **activity the engine does not express as tool calls**: `TodoList` becomes
@@ -176,7 +179,7 @@ verified end to end.** Present today:
   the engine snapshots the tool list at session start, they are seeded through a
   bootstrap session that stays alive with the ACP session
 - **MCP-over-ACP**: a v2 client that hosts an MCP server itself
-  (`mcp/connect`) is reached through `kimi-acp mcp-bridge`, a stdio proxy the
+  (`mcp/connect`) is reached through `kimi-code-acp mcp-bridge`, a stdio proxy the
   engine spawns; MCP JSON-RPC is tunnelled over `mcp/message` in both
   directions and the tunnel disconnects with its session
 - **ACP v1 and v2**: one connection routes on the client's `initialize` —
@@ -304,11 +307,11 @@ as a record of what the client actually needs.
 
 ```
 build/moonshot-ai-kimi-code-acp-<version>.tgz  the publishable tarball
-build/npx-cache/npx/kimi-acp/                  self-contained install
+build/npx-cache/npx/kimi-code-acp/                  self-contained install
   package.json                                 pins @moonshot-ai/kimi-code-acp
   package-lock.json
   node_modules/@moonshot-ai/kimi-code-acp/     dist/main.mjs
-  node_modules/.bin/kimi-acp                   the shim Zed runs
+  node_modules/.bin/kimi-code-acp                   the shim Zed runs
 build/npx-cache/kimi-code/                     the published CLI's own tree
   package.json                                 pins @moonshot-ai/kimi-code
   package-lock.json

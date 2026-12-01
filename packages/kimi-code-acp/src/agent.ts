@@ -94,7 +94,7 @@ import {
   fallbackTitle,
   generateTitle,
   preprocessPrompt,
-  readTitleSettings,
+  parseTitleSettings,
   resolveTitleConfig,
   withTitleLock,
 } from './title';
@@ -351,7 +351,7 @@ export async function newSession(state: AgentState, params: NewSessionRequest): 
   const entry = await registerSession(state, session);
   // Snapshot the switch now: the fallback must be shown at the first prompt,
   // before an async config read could answer whether titles are enabled.
-  entry.autoTitleEnabled = resolveTitleConfig(config, readTitleSettings(harness.configPath)).enabled;
+  entry.autoTitleEnabled = resolveTitleConfig(config, parseTitleSettings()).enabled;
   const { configOptions, modes } = await surface(state, session);
   log.info('acp: session created', { sessionId: session.id, cwd: params.cwd, model });
   void notifyListChange(state, session.id);
@@ -1359,7 +1359,7 @@ function runAutoTitle(
     try {
       const harness = await harnessOf(state);
       const config = await harness.getConfig();
-      const settings = readTitleSettings(harness.configPath);
+      const settings = parseTitleSettings();
       if (stale() || !resolveTitleConfig(config, settings).enabled) return;
       const status = await entry.session.getStatus().catch(() => undefined);
       const title = await generateTitle({
@@ -1429,7 +1429,7 @@ export async function generateSessionTitle(
   if (prompt === undefined) return undefined;
   const harness = await harnessOf(state);
   const config = await harness.getConfig();
-  const settings = readTitleSettings(harness.configPath);
+  const settings = parseTitleSettings();
   const status = await entry.session.getStatus().catch(() => undefined);
   return generateTitle({
     config,

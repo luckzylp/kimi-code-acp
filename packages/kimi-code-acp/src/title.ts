@@ -16,24 +16,20 @@
  * lives in the engine's session), so for that one model the engine's generator
  * is the transport — still a single completion on the session's own model.
  *
- * Configuration lives in an adapter-only `[title]` table in config.toml. The
- * engine ignores unknown top-level tables, and the adapter reads the same file
- * directly (the v2 engine does not expose `KimiConfig.raw`). These budget keys
- * describe the direct request; the managed path uses the engine's own excerpt
- * (up to three user prompts, 1000 characters) and its 200-character title cap,
- * after which the adapter still applies `sanitizeTitle`.
+ * Configuration comes from `KIMI_ACP_TITLE_*` environment variables, so the
+ * adapter never writes to the engine's config.toml. These budget keys describe
+ * the direct request; the managed path uses the engine's own excerpt (up to
+ * three user prompts, 1000 characters) and its 200-character title cap, after
+ * which the adapter still applies `sanitizeTitle`.
  *
- * ```toml
- * [title]
- * enabled = true                   # default: follows auto_session_title
- * model = "deepseek/deepseek-chat" # optional model alias; default: session model
- * max_input_bytes = 800
- * max_output_tokens = 512          # a ceiling, not a spend: see TITLE_DEFAULTS
- * timeout_secs = 15
+ * ```
+ * KIMI_ACP_TITLE_ENABLED=true        # default: follows auto_session_title
+ * KIMI_ACP_TITLE_MODEL=deepseek/deepseek-chat   # optional alias; default: session model
+ * KIMI_ACP_TITLE_MAX_INPUT_BYTES=800
+ * KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS=512  # a ceiling, not a spend: see TITLE_DEFAULTS
+ * KIMI_ACP_TITLE_TIMEOUT_SECS=15
  * ```
  */
-import { readFileSync } from 'node:fs';
-
 import type { KimiConfig } from '@moonshot-ai/kimi-code-sdk';
 
 import { log } from './log';
@@ -85,7 +81,7 @@ export const TITLE_SYSTEM_PROMPT = [
   '- "帮我修复令牌包含两个点时 JWT 解析器崩溃的问题" -> "修复 JWT 解析崩溃"',
 ].join('\n');
 
-/** The `[title]` table, as read from config.toml. */
+/** The `KIMI_ACP_TITLE_*` environment, as read from the process. */
 export interface TitleSettings {
   readonly enabled?: boolean | undefined;
   readonly model?: string | undefined;
@@ -144,38 +140,14 @@ export interface TitleGenerationInput {
   readonly managed?: ((force: boolean, withAssistant: boolean) => Promise<string | undefined>) | undefined;
 }
 
-/**
- * Strip a TOML `#` comment that is outside a quoted string, so
- * `enabled = false # off` parses. The `[title]` values are simple scalars; a
- * full TOML parser would be a dependency for one table.
- */
-function stripTomlComment(value: string): string {
-  let quote: '"' | "'" | undefined;
-  for (let index = 0; index < value.length; index += 1) {
-    const char = value[index];
-    if (quote === undefined) {
-      if (char === '"' || char === "'") quote = char;
-      else if (char === '#') return value.slice(0, index);
-    } else if (char === quote) {
-      quote = undefined;
-    }
-  }
-  return value;
-}
-
-function tomlString(value: string): string | undefined {
-  const trimmed = value.trim();
-  const double = /^"((?:[^"\\]|\\.)*)"$/.exec(trimmed);
-  if (double !== null) {
-    const body = double[1] ?? '';
-    return body.replace(/\\(["\\])/g, '$1');
-  }
-  const single = /^'([^']*)'$/.exec(trimmed);
-  if (single !== null) return single[1];
-  // A bare token is not valid TOML, but accepting it makes a hand-written
-  // `model = foo` work instead of silently disabling titles.
-  return trimmed.length === 0 || trimmed.startsWith('[') ? undefined : trimmed;
-}
+/** Environment variable names for the title request. */
+export const TITLE_ENV = {
+  enabled: 'KIMI_ACP_TITLE_ENABLED',
+  model: 'KIMI_ACP_TITLE_MODEL',
+  maxInputBytes: 'KIMI_ACP_TITLE_MAX_INPUT_BYTES',
+  maxOutputTokens: 'KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS',
+  timeoutSecs: 'KIMI_ACP_TITLE_TIMEOUT_SECS',
+} as const;
 
 function positiveInteger(value: string, max: number): number | undefined {
   const parsed = Number(value.trim());
@@ -183,60 +155,23 @@ function positiveInteger(value: string, max: number): number | undefined {
 }
 
 /**
- * Parse the `[title]` table out of a config.toml document. Unknown keys and
- * other tables are ignored. Throws nothing: a malformed value is skipped and
- * the default applies.
+ * Read the title settings from an environment. Unknown variables are ignored.
+ * Throws nothing: a malformed value is skipped and the default applies.
  */
-export function parseTitleSettings(text: string): TitleSettings {
+export function parseTitleSettings(env: NodeJS.ProcessEnv = process.env): TitleSettings {
   let enabled: boolean | undefined;
-  let model: string | undefined;
-  let maxInputBytes: number | undefined;
-  let maxOutputTokens: number | undefined;
-  let timeoutMs: number | undefined;
-  let inTitle = false;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = stripTomlComment(rawLine).trim();
-    const header = /^\[([^\]]+)\]$/.exec(line);
-    if (header !== null) {
-      inTitle = header[1]?.trim().toLowerCase() === 'title';
-      continue;
-    }
-    if (!inTitle) continue;
-    const entry = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
-    if (entry === null) continue;
-    const key = entry[1]?.toLowerCase();
-    const value = entry[2] ?? '';
-    switch (key) {
-      case 'enabled':
-        if (value === 'true') enabled = true;
-        else if (value === 'false') enabled = false;
-        break;
-      case 'model': {
-        const parsed = tomlString(value);
-        if (parsed !== undefined && parsed.length > 0) model = parsed;
-        break;
-      }
-      case 'max_input_bytes': {
-        const parsed = positiveInteger(value, 1_000_000);
-        if (parsed !== undefined) maxInputBytes = parsed;
-        break;
-      }
-      case 'max_output_tokens': {
-        const parsed = positiveInteger(value, 4_096);
-        if (parsed !== undefined) maxOutputTokens = parsed;
-        break;
-      }
-      case 'timeout_secs': {
-        const seconds = Number(value.trim());
-        if (Number.isFinite(seconds) && seconds > 0) {
-          timeoutMs = Math.min(60_000, Math.max(100, Math.round(seconds * 1_000)));
-        }
-        break;
-      }
-      default:
-        break;
-    }
-  }
+  const rawEnabled = env[TITLE_ENV.enabled]?.trim().toLowerCase();
+  if (rawEnabled === 'true' || rawEnabled === '1') enabled = true;
+  else if (rawEnabled === 'false' || rawEnabled === '0') enabled = false;
+
+  const model = env[TITLE_ENV.model]?.trim() || undefined;
+  const maxInputBytes = positiveInteger(env[TITLE_ENV.maxInputBytes] ?? '', 1_000_000);
+  const maxOutputTokens = positiveInteger(env[TITLE_ENV.maxOutputTokens] ?? '', 4_096);
+  const seconds = Number(env[TITLE_ENV.timeoutSecs]?.trim() ?? Number.NaN);
+  // An empty or malformed value is skipped; the default applies.
+  const timeoutMs = Number.isFinite(seconds) && seconds > 0
+    ? Math.min(60_000, Math.max(100, Math.round(seconds * 1_000)))
+    : undefined;
   return {
     ...(enabled === undefined ? {} : { enabled }),
     ...(model === undefined ? {} : { model }),
@@ -246,20 +181,10 @@ export function parseTitleSettings(text: string): TitleSettings {
   };
 }
 
-/** Read the `[title]` table from the harness's config path; absent is normal. */
-export function readTitleSettings(configPath: string | undefined): TitleSettings {
-  if (configPath === undefined || configPath.length === 0) return {};
-  try {
-    return parseTitleSettings(readFileSync(configPath, 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
 /**
- * Layer the adapter's `[title]` table over the engine's `autoSessionTitle`.
+ * Layer the `KIMI_ACP_TITLE_*` environment over the engine's `autoSessionTitle`.
  * Automatic titles are on unless the user turned them off; an explicit
- * `[title] enabled` wins over the engine's setting.
+ * `KIMI_ACP_TITLE_ENABLED` wins over the engine's setting.
  */
 export function resolveTitleConfig(config: KimiConfig, settings: TitleSettings): TitleConfig {
   return {
@@ -532,7 +457,7 @@ interface ResolvedAlias {
 }
 
 /**
- * Pick the model alias a title uses: `[title] model` when it names a
+ * Pick the model alias a title uses: `KIMI_ACP_TITLE_MODEL` when it names a
  * configured alias, else the session's, else the default. A session model
  * that is gone from the config resolves to nothing — the design forbids
  * quietly titling with another paid model.
@@ -545,7 +470,7 @@ function resolveAlias(
   const models = (config.models ?? {}) as Record<string, Record<string, unknown>>;
   const known = (alias: string | undefined): alias is string => alias !== undefined && models[alias] !== undefined;
   if (preferredAlias !== undefined && !known(preferredAlias)) {
-    log.warn('acp: [title] model is not a configured alias; using the session model', {
+    log.warn('acp: KIMI_ACP_TITLE_MODEL is not a configured alias; using the session model', {
       alias: preferredAlias,
     });
   }
@@ -599,7 +524,7 @@ export type TitleTarget =
 /**
  * Resolve the title target once. Managed OAuth is decided before the endpoint:
  * it has a base URL but no key the adapter can send, so a direct attempt would
- * only 401. A configured `[title] model` with a direct key still goes direct.
+ * only 401. A configured `KIMI_ACP_TITLE_MODEL` with a direct key still goes direct.
  */
 export function resolveTitleTarget(
   config: KimiConfig,

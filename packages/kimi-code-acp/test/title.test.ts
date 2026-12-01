@@ -1,7 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -18,8 +15,8 @@ import {
   MAX_TITLE_CHARS,
   parseTitleSettings,
   preprocessPrompt,
-  readTitleSettings,
   resolveTitleConfig,
+  TITLE_ENV,
   resolveTitleModel,
   sanitizeTitle,
   truncateUtf8,
@@ -27,23 +24,15 @@ import {
 } from '../src/title';
 
 describe('parseTitleSettings', () => {
-  it('reads the adapter title table and ignores everything else', () => {
-    const settings = parseTitleSettings(
-      [
-        'autoSessionTitle = false',
-        '',
-        '[title]',
-        'enabled = true # the explicit table wins',
-        'model = "deepseek/deepseek-chat"',
-        'max_input_bytes = 500',
-        'max_output_tokens = 24',
-        'timeout_secs = 4.5',
-        '',
-        '[other]',
-        'enabled = false',
-        'model = "ignored"',
-      ].join('\n'),
-    );
+  it('reads the title environment and ignores everything else', () => {
+    const settings = parseTitleSettings({
+      KIMI_MODEL_NAME: 'ignored',
+      [TITLE_ENV.enabled]: 'true',
+      [TITLE_ENV.model]: 'deepseek/deepseek-chat',
+      [TITLE_ENV.maxInputBytes]: '500',
+      [TITLE_ENV.maxOutputTokens]: '24',
+      [TITLE_ENV.timeoutSecs]: '4.5',
+    });
     expect(settings).toEqual({
       enabled: true,
       model: 'deepseek/deepseek-chat',
@@ -53,24 +42,23 @@ describe('parseTitleSettings', () => {
     });
   });
 
-  it('keeps defaults for malformed values', () => {
-    const settings = parseTitleSettings(
-      ['[title]', 'enabled = maybe', 'max_input_bytes = -1', 'max_output_tokens = 0', 'timeout_secs = 0'].join('\n'),
-    );
-    expect(settings).toEqual({});
+  it('keeps defaults for malformed or empty values', () => {
+    expect(
+      parseTitleSettings({
+        [TITLE_ENV.enabled]: 'maybe',
+        [TITLE_ENV.model]: '   ',
+        [TITLE_ENV.maxInputBytes]: '-1',
+        [TITLE_ENV.maxOutputTokens]: '0',
+        [TITLE_ENV.timeoutSecs]: '0',
+      }),
+    ).toEqual({});
+    expect(parseTitleSettings({})).toEqual({});
   });
 
-  it('reads a title table from a file, and tolerates a missing one', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kimi-title-'));
-    try {
-      const path = join(dir, 'config.toml');
-      writeFileSync(path, '[title]\nenabled = false\nmodel = "cheap"\n', 'utf8');
-      expect(readTitleSettings(path)).toEqual({ enabled: false, model: 'cheap' });
-      expect(readTitleSettings(join(dir, 'missing.toml'))).toEqual({});
-      expect(readTitleSettings(undefined)).toEqual({});
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it('accepts 1/0 for enabled and trims the model alias', () => {
+    expect(parseTitleSettings({ [TITLE_ENV.enabled]: '0' }).enabled).toBe(false);
+    expect(parseTitleSettings({ [TITLE_ENV.enabled]: '1' }).enabled).toBe(true);
+    expect(parseTitleSettings({ [TITLE_ENV.model]: ' cheap ' }).model).toBe('cheap');
   });
 });
 
