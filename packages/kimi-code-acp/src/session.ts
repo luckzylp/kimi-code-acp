@@ -1110,7 +1110,9 @@ export class SessionBridge {
           run !== undefined &&
           !run.settled &&
           run.goal !== true &&
-          this.heldTasks.size === 0
+          this.heldTasks.size === 0 &&
+          this.pendingTaskNotices.size === 0 &&
+          this.deferred === undefined
         ) {
           this.settle(run, 'end_turn');
         }

@@ -808,6 +808,9 @@ describe('a run and the background work its turn started', () => {
     emit(promptSteered('task:call_2:completed'));
     emit(turnEnded(2));
     await sleep(30);
+    // An idle status between the turns must not settle the deferred run.
+    emit({ type: 'event.session.status_changed', agentId: 'main', status: 'idle' });
+    await sleep(10);
     expect(state.reason).toBeUndefined();
 
     emit(turnStarted(3, { kind: 'task', taskId: 'call_2', status: 'completed' }, 'task:call_2:completed'));
