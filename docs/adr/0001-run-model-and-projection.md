@@ -123,19 +123,29 @@ Rules:
    arrives after the prompt settled) streams normally and is introduced by one
    `user_message_chunk` note derived from its origin. That note is what keeps
    engine-started work visible; turns inside a run get none.
-3. A background task a turn started does **not** keep the run alive. The
-   engine moves a foreground command that hits its timeout to the background
-   instead of killing it; the prompt settles at that turn's end, and the
-   command's result arrives in a turn of its own — unowned, introduced by one
-   note (rule 2). This is deliberate: a long build or test must not leave the
-   client's composer busy for minutes. The task and its tool card keep
-   streaming independently; only a goal run still outlives its turns.
-4. A goal run is the only run that waits past a turn end. Its continuation
+3. A background task a turn started keeps running after the turn. How long
+   the run stays open depends on what the client can observe:
+   - **v1** (Zed): the client derives `Generating`/Stop from its own pending
+     `session/prompt`. If the prompt settled at the turn end, the client would
+     look idle (grey Send, no Stop) while the task and its result turn stream.
+     The run therefore stays open until the turn that reports the task's
+     result; while it waits, a prompt the user sends is steered and takes the
+     next turn, and a cancel stops the task. A short grace
+     (`TASK_FOLLOW_UP_GRACE_MS`) settles the run if that result turn never
+     arrives. Deliberate backgrounding (`run_in_background`) is excluded: the
+     model handed the turn back.
+   - **v2**: foreground state is explicit (`state_update`), so the prompt
+     settles at the turn end and the result arrives as an engine turn with one
+     note (rule 2). The task and tool card keep streaming; the client can send.
+4. A goal run is the only run that waits past all its turns. Its continuation
    turns end `completed` without settling it; `goal.updated` (or a cancel)
    does. A steered prompt takes the next turn and settles a held goal run
    first, with the outcome of the turn it did have; the steered prompt's run
    owns the next turn. A queued run that fails to submit cannot drop the
-   goal's hold.
+   goal's hold. Separately, an engine-started turn with **no** request (a cron
+   job, a schedule, a task result in v2) is adopted as a run: the adapter has
+   no prompt to answer, but adoption makes it steerable and stoppable for the
+   duration of its turn.
 5. A cancelled turn settles without waiting for its tasks. Cancel stops every
    main-agent background task the session started (`session.stopBackgroundTask`),
    whether or not the prompt that launched it still owns a run; the prompt
@@ -301,7 +311,7 @@ The chain was re-validated on 2026-11-26 against `@moonshot-ai/kimi-code@2.8.1`
 | goal / subagent cards | `node scripts/test.mjs` | unit tests cover card ids, lifecycle status mapping, budget text, subagent states |
 | wire contract | `node scripts/test.mjs` | every v1/v2 update, config option and handshake the adapter emits parses with the ACP SDK's zod schemas |
 | goal extension | `node scripts/e2e.mjs` | `_session/goal set` opens the goal card, `/goal status` reads it, `_session/goal clear` closes it |
-| protocol suite | `node scripts/protocol-suite.mjs` | 107 cases: handshake, lifecycle (new/load/resume/fork/delete/close), prompts, cancel/steering, permission kinds, terminals, declared + hosted MCP (including a failing server), goal, cursors + rewind (including a reload after rewind), concurrent sessions, workspace skills, structured notices, compaction shapes, AIR meta/goal/rename, provider mutations, modes auto/yolo/default via set_mode, thinking option, /tower, logout, the remaining TUI-parity commands (normal + failing), v2 lifecycle/steering/goal and its errors, malformed JSON-RPC frames, custom API keys, session titles (automatic + fallback, first-turn assistant context, cancelled first turn, dedicated model, input cap, image-only freeze, restored freeze, close/user-rename abort), native subagent sessions, AIR session index, long shell command cards, an auto-backgrounded command that does not hold the prompt, a prompt sent while it still runs |
+| protocol suite | `node scripts/protocol-suite.mjs` | 107 cases: handshake, lifecycle (new/load/resume/fork/delete/close), prompts, cancel/steering, permission kinds, terminals, declared + hosted MCP (including a failing server), goal, cursors + rewind (including a reload after rewind), concurrent sessions, workspace skills, structured notices, compaction shapes, AIR meta/goal/rename, provider mutations, modes auto/yolo/default via set_mode, thinking option, /tower, logout, the remaining TUI-parity commands (normal + failing), v2 lifecycle/steering/goal and its errors, malformed JSON-RPC frames, custom API keys, session titles (automatic + fallback, first-turn assistant context, cancelled first turn, dedicated model, input cap, image-only freeze, restored freeze, close/user-rename abort), native subagent sessions, AIR session index, long shell command cards, a v1 hold through an auto-backgrounded command's result turn, a prompt steered while that run waits |
 | protocol cancel | `node scripts/e2e.mjs` | `$/cancel_request` cancels the prompt it names |
 | replay plan | `node scripts/e2e.mjs` | `session/load` restores the plan from the TodoList call in history |
 | install tree | `node scripts/pack.mjs` | 2.6 MB tarball, installed `node_modules` + lockfile, handshake from the installed copy |

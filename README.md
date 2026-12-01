@@ -241,10 +241,16 @@ verified end to end.** Present today:
  - the **run** model: engine 2.8 runs a prompt as one turn (model steps and
    tool calls are steps inside it), so a prompt settles when its turn ends, with
    `end_turn` / `cancelled` / `refusal` mapped from the turn's reason. A command
-   the turn moved to the background at its timeout keeps running but no longer
-   holds the prompt: its result arrives as an engine turn with one note, and the
-   client can send meanwhile. Only a goal run outlives its turns. Cancel and
-   close stop the session's background tasks even after their prompt settled.
+   the turn moved to the background at its timeout keeps running. A **v1**
+   client (Zed) derives its generating/Stop state from the pending prompt, so
+   the run stays open until the turn that reports the task's result: the client
+   keeps Stop and queue-send for the whole wait. A **v2** client reports
+   foreground state explicitly, so it settles at the turn end and gets the
+   result as an engine turn with one note. A turn the engine starts with no
+   request is adopted as a run, so a prompt sent then is steered and a late
+   Stop still has something to cancel. Only a goal run outlives its turns.
+   Cancel and close stop the session's background tasks even after their prompt
+   settled.
 - coalesced `agent_message_chunk` / `agent_thought_chunk` streaming with one
   `messageId` per message, through a single ordered outbox
 - **tool cards**: title/kind/status, `rawInput`/`rawOutput`, diff content,

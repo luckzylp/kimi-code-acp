@@ -480,6 +480,10 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
     air: state.capabilities.air,
     subagents: state.capabilities.subagents,
     cwd: session.workDir,
+    // A v1 client (Zed) derives generating state from its pending prompt, so
+    // the run stays open through the background task's result turn. v2 reports
+    // `state_update` instead and keeps the prompt settled.
+    holdForTaskResults: v2 === undefined,
     send: async (notification) => {
       if (client !== undefined) {
         await client.notify(methods.client.session.update, notification);
@@ -1178,8 +1182,9 @@ export async function prompt(
   const armed = beginAutoTitle(entry, titlePrompt);
   // A prompt that arrives while a turn is live is steered into it instead of
   // being rejected; the running turn's own updates carry the answer. This
-  // includes an engine-started task-result turn with no owning run.
-  if (entry.bridge.hasLiveTurn() || entry.bridge.isBusy()) {
+  // includes an engine-started task-result turn, adopted as a run so the
+  // client stays in its generating state while it runs.
+  if (entry.bridge.isBusy()) {
     // The engine queues the message, ends the running turn at the step boundary
     // and runs it as the next turn; this request owns that turn and settles with
     // its own outcome (never a placeholder), like a queued `session/prompt` in

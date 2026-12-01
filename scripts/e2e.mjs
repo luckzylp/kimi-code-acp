@@ -773,6 +773,21 @@ async function steeringScenario() {
     },
     async ({ agent, workDir }) => {
       const sessionId = await newSession(agent, workDir);
+      // A fresh session has no turn to steer into.
+      const idle = await agent.request(
+        '_session/steering',
+        {
+          sessionId,
+          prompt: [{ type: 'text', text: 'later' }],
+          _meta: { steering: { idleBehavior: 'promptRequired' } },
+        },
+        30_000,
+      );
+      if (idle.outcome !== 'promptRequired') {
+        throw new Error(`idle steering returned ${String(idle.outcome)}, expected promptRequired`);
+      }
+      ok('idle steering honoured promptRequired');
+
       const first = agent.request(
         'session/prompt',
         { sessionId, prompt: [{ type: 'text', text: 'start the slow turn' }] },
@@ -790,20 +805,6 @@ async function steeringScenario() {
       ok('_session/steering injected into the running turn');
       const response = await first;
       if (response.stopReason !== 'end_turn') throw new Error('the steered run did not finish');
-
-      const idle = await agent.request(
-        '_session/steering',
-        {
-          sessionId,
-          prompt: [{ type: 'text', text: 'later' }],
-          _meta: { steering: { idleBehavior: 'promptRequired' } },
-        },
-        30_000,
-      );
-      if (idle.outcome !== 'promptRequired') {
-        throw new Error(`idle steering returned ${String(idle.outcome)}, expected promptRequired`);
-      }
-      ok('idle steering honoured promptRequired');
     },
   );
 }

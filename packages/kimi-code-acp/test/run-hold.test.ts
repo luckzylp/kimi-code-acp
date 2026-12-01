@@ -55,7 +55,7 @@ function fakeSession() {
   };
 }
 
-function bridgeWith(sessionOverrides: Record<string, unknown> = {}) {
+function bridgeWith(sessionOverrides: Record<string, unknown> = {}, bridgeOptions: Record<string, unknown> = {}) {
   const fake = fakeSession();
   Object.assign(fake.session, sessionOverrides);
   const notifications: Array<Record<string, unknown>> = [];
@@ -63,6 +63,10 @@ function bridgeWith(sessionOverrides: Record<string, unknown> = {}) {
     sessionId: 'session_test',
     session: fake.session as unknown as KimiSession,
     shadowTerminals: false,
+    // Production v1 enables this; the default-off tests below exercise the
+    // other arrangements explicitly.
+    holdForTaskResults: false,
+    ...bridgeOptions,
     send: (notification) => {
       notifications.push(notification as unknown as Record<string, unknown>);
     },
@@ -107,8 +111,8 @@ function turnEnded(turnId = 1, reason = 'completed') {
 }
 
 /** The engine names the prompt behind a turn at its first step (`origin.kind` tells whose it is). */
-function turnPrompt(turnId: number, origin: Record<string, unknown>) {
-  return { type: 'turn.prompt', agentId: 'main', turnId, origin, promptId: `prompt_${turnId}`, input: [] };
+function turnPrompt(turnId: number, origin: Record<string, unknown>, promptId = `prompt_${turnId}`) {
+  return { type: 'turn.prompt', agentId: 'main', turnId, origin, promptId, input: [] };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -168,7 +172,7 @@ describe('a run and the background work its turn started', () => {
     expect(bridge.isBusy()).toBe(false);
   });
 
-  it('lets the result turn of a finished task run unowned', async () => {
+  it('lets the result turn of a finished task run as an adopted turn', async () => {
     const { bridge, emit } = bridgeWith();
     const command = foregroundCommand();
     const state = observe(bridge.prompt('do it') as Promise<string>);
@@ -178,10 +182,11 @@ describe('a run and the background work its turn started', () => {
     emit(turnEnded());
     emit(command.taskTerminated);
     // The engine reports the result in a turn of its own; the prompt is
-    // already answered, so this turn belongs to nobody.
+    // already answered, so the turn is adopted and keeps the session busy.
     emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }));
     await sleep(30);
     expect(state.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(true);
     emit(turnEnded(2));
     await sleep(10);
     expect(state.reason).toBe('end_turn');
@@ -229,7 +234,7 @@ describe('a run and the background work its turn started', () => {
   });
 
   it('settles the first prompt at its turn and runs the task result unowned', async () => {
-    const { bridge, emit } = bridgeWith();
+    const { bridge, emit, calls } = bridgeWith();
     const command = foregroundCommand();
     const first = observe(bridge.prompt('do it') as Promise<string>);
     emit(turnStarted());
@@ -241,19 +246,21 @@ describe('a run and the background work its turn started', () => {
     // The user sends the next prompt while the task still runs; it is its own
     // turn, not part of the task's result turn.
     const second = observe(bridge.steerAsRun('and this too') as Promise<string>);
-    emit(turnStarted(2, { kind: 'user' }));
-    emit(turnPrompt(2, { kind: 'user' }));
+    emit(turnStarted(2, { kind: 'user' }, calls.steers[0]));
+    emit(turnPrompt(2, { kind: 'user' }, calls.steers[0]));
     await sleep(10);
     expect(second.reason).toBeUndefined();
     emit(turnEnded(2));
     await sleep(10);
     expect(second.reason).toBe('end_turn');
     expect(bridge.isBusy()).toBe(false);
-    // The command's result turn now belongs to nobody: an engine turn, not a run.
+    // The command's result turn is adopted: busy while it runs, idle after.
     emit(command.taskTerminated);
     emit(turnStarted(3, { kind: 'task', taskId: 'call_1', status: 'completed' }));
     emit(turnPrompt(3, { kind: 'task', taskId: 'call_1' }));
+    expect(bridge.isBusy()).toBe(true);
     emit(turnEnded(3));
+    await bridge.flush();
     await sleep(10);
     expect(first.reason).toBe('end_turn');
     expect(second.reason).toBe('end_turn');
@@ -511,13 +518,13 @@ describe('a run and the background work its turn started', () => {
   });
   it('does not let an old turn or another prompt settle a newer run', async () => {
     const { bridge, emit } = bridgeWith();
-    // The previous turn is still ending when the new prompt is submitted.
-    emit(turnStarted(8));
-    const run = observe(bridge.prompt('continue') as Promise<string>);
+    // An adopted engine turn is still running when the new prompt arrives, so
+    // the prompt is steered behind it.
+    emit(turnStarted(8, { kind: 'task', taskId: 'bash-1', status: 'completed' }, 'task:bash-1:completed'));
+    const run = observe(bridge.steerAsRun('continue') as Promise<string>);
     await sleep(10);
 
-    // A background task's prompt.completed can land in the same tick; it does
-    // not own this run.
+    // The adopted turn's own prompt.completed settles the adopted run only.
     emit({ type: 'prompt.completed', agentId: 'main', promptId: 'task:bash-1:completed', reason: 'completed' });
     await sleep(5);
     expect(run.reason).toBeUndefined();
@@ -528,9 +535,12 @@ describe('a run and the background work its turn started', () => {
     expect(run.reason).toBeUndefined();
 
     // The new run's own turn settles it.
+    emit(turnStarted(9, { kind: 'user' }));
+    emit(turnPrompt(9, { kind: 'user' }));
     emit(turnEnded(9));
     await sleep(5);
     expect(run.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
   });
 
   it('settles a run on its own prompt.completed', async () => {
@@ -592,13 +602,174 @@ describe('a run and the background work its turn started', () => {
     expect(goal.reason).toBe('end_turn');
   });
 
-  it('reports a live turn during an unowned result turn', async () => {
-    const { bridge, emit } = bridgeWith();
-    emit(turnStarted(1, { kind: 'task', taskId: 'call_1' }));
-    expect(bridge.hasLiveTurn()).toBe(true);
-    expect(bridge.isBusy()).toBe(false);
+  it('adopts an unowned result turn so the client sees a live run', async () => {
+    const { bridge, emit, notifications } = bridgeWith();
+    emit(turnStarted(1, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:bash-1:completed'));
+    // A v1 client only knows work is happening while a prompt is pending: the
+    // adopted turn keeps the session busy for exactly its own duration.
+    expect(bridge.isBusy()).toBe(true);
+    // The note is written through the ordered outbox, asynchronously.
+    await bridge.flush();
+    expect(
+      notifications.some(
+        (notification) =>
+          (notification.update as { sessionUpdate?: string }).sessionUpdate === 'user_message_chunk',
+      ),
+    ).toBe(true);
     emit(turnEnded(1));
-    expect(bridge.hasLiveTurn()).toBe(false);
+    await sleep(5);
+    expect(bridge.isBusy()).toBe(false);
+  });
+
+  it('settles an adopted turn when its prompt.completed is the only end event', async () => {
+    const { bridge, emit } = bridgeWith();
+    emit(turnStarted(1, { kind: 'task', taskId: 'call_1' }, 'task:bash-1:completed'));
+    expect(bridge.isBusy()).toBe(true);
+    emit({ type: 'prompt.completed', agentId: 'main', promptId: 'task:bash-1:completed', reason: 'completed' });
+    await sleep(5);
+    expect(bridge.isBusy()).toBe(false);
+  });
+
+  it('a prompt sent during an adopted turn is steered and settles with its own turn', async () => {
+    const { bridge, emit, calls } = bridgeWith();
+    emit(turnStarted(1, { kind: 'task', taskId: 'call_1' }, 'task:bash-1:completed'));
+    const steered = observe(bridge.steerAsRun('continue') as Promise<string>);
+    await sleep(5);
+    expect(calls.steers.length).toBe(1);
+    // The adopted turn ends: its run has no request, so the steered prompt
+    // is promoted to own the next turn.
+    emit(turnEnded(1));
+    await sleep(5);
+    expect(steered.reason).toBeUndefined();
+    expect(bridge.isBusy()).toBe(true);
+    emit(turnStarted(2, { kind: 'user' }));
+    emit(turnPrompt(2, { kind: 'user' }));
+    emit(turnEnded(2));
+    await sleep(5);
+    expect(steered.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
+  });
+
+  it('cancel during an adopted turn cancels the engine and settles busy', async () => {
+    const { bridge, emit, calls } = bridgeWith();
+    emit(turnStarted(1, { kind: 'task', taskId: 'call_1' }, 'task:bash-1:completed'));
+    expect(bridge.isBusy()).toBe(true);
+    bridge.cancel();
+    await sleep(5);
+    expect(calls.cancel).toBe(1);
+    // The live turn answers the cancel itself.
+    expect(bridge.isBusy()).toBe(true);
+    emit(turnEnded(1, 'cancelled'));
+    await sleep(5);
+    expect(bridge.isBusy()).toBe(false);
+  });
+
+  it('does not adopt the orphan turn of a cancelled prompt', async () => {
+    const { bridge, emit, calls, notifications } = bridgeWith();
+    const first = observe(bridge.prompt('do it') as Promise<string>);
+    await sleep(5);
+    bridge.cancel();
+    await sleep(5);
+    expect(first.reason).toBe('cancelled');
+    emit(turnStarted(1, { kind: 'user' }, 'prompt_1'));
+    await sleep(5);
+    expect(calls.cancel).toBe(2);
+    emit(turnEnded(1, 'cancelled'));
+    await sleep(5);
+    expect(bridge.isBusy()).toBe(false);
+    // No "continued on its own" note for a turn the cancel stopped.
+    await bridge.flush();
+    expect(
+      notifications.filter(
+        (notification) =>
+          (notification.update as { sessionUpdate?: string }).sessionUpdate === 'user_message_chunk',
+      ).length,
+    ).toBe(0);
+  });
+
+  it('v1 holds the run until the background task result turn ends', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
+    const command = foregroundCommand();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit(command.taskStarted);
+    emit(turnEnded());
+    await sleep(20);
+    // The v1 client derives "generating" from this pending prompt: keep it
+    // open through the wait, so Stop and queue-send stay available.
+    expect(state.reason).toBeUndefined();
+    expect(bridge.isBusy()).toBe(true);
+
+    emit(command.taskTerminated);
+    emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }));
+    emit(turnPrompt(2, { kind: 'task', taskId: 'call_1' }));
+    emit(turnEnded(2));
+    await bridge.flush();
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
+  });
+
+  it('v1 settles the hold if the result turn never arrives', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true, followUpGraceMs: 5 });
+    const command = foregroundCommand();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit(command.taskStarted);
+    emit(turnEnded());
+    emit(command.taskTerminated);
+    await sleep(40);
+    expect(state.reason).toBe('end_turn');
+  });
+
+  it('v1 gives the hold to a steered prompt', async () => {
+    const { bridge, emit, calls } = bridgeWith({}, { holdForTaskResults: true });
+    const command = foregroundCommand();
+    const first = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit(command.taskStarted);
+    emit(turnEnded());
+    await sleep(10);
+    expect(first.reason).toBeUndefined();
+
+    const second = observe(bridge.steerAsRun('and this too') as Promise<string>);
+    emit(turnStarted(2, { kind: 'user' }, calls.steers[0]));
+    emit(turnPrompt(2, { kind: 'user' }, calls.steers[0]));
+    await sleep(10);
+    expect(first.reason).toBe('end_turn');
+    expect(second.reason).toBeUndefined();
+    emit(turnEnded(2));
+    await sleep(10);
+    expect(second.reason).toBe('end_turn');
+  });
+
+  it('v1 cancel during a hold stops the task and settles cancelled', async () => {
+    const { bridge, emit, calls } = bridgeWith({}, { holdForTaskResults: true });
+    const command = foregroundCommand();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit(command.taskStarted);
+    emit(turnEnded());
+    bridge.cancel();
+    await sleep(10);
+    expect(state.reason).toBe('cancelled');
+    expect(calls.stopped).toEqual(['call_1']);
+  });
+
+  it('v1 does not hold for a run_in_background task', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
+    const command = foregroundCommand({ runInBackground: true });
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit(command.taskStarted);
+    emit(turnEnded());
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
   });
 
 });
