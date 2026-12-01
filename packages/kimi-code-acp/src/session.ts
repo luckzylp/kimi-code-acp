@@ -109,6 +109,14 @@ interface TaskHold {
  */
 const TASK_FOLLOW_UP_GRACE_MS = 1_000;
 
+/**
+ * How long a v1 run waits for the turn that consumes a task-completed
+ * notification already queued by the engine. The notification is delivered at
+ * the next turn boundary, which can be after the turn it arrived in; the
+ * engine starts that turn as soon as the boundary is reached.
+ */
+const TASK_NOTICE_GRACE_MS = 30_000;
+
 /** The `session.meta.updated` patch fields that tell a real title from a placeholder. */
 interface TitlePatch {
   readonly isCustomTitle?: unknown;
@@ -243,6 +251,8 @@ export class SessionBridge {
   private readonly backgroundTasks = new Set<string>();
   /** v1: tasks that keep the live run open until their result turn. */
   private readonly heldTasks = new Set<string>();
+  /** Task-completed notifications queued by the engine, not yet in a turn. */
+  private readonly pendingTaskNotices = new Set<string>();
   /** Tool calls launched with `run_in_background`: the model returned control. */
   private readonly backgroundCalls = new Set<string>();
   /** A goal run between its turns: it settles when the goal stops, not at a turn end. */
@@ -620,6 +630,7 @@ export class SessionBridge {
     // run-level set covers a v1 hold that still owns the prompt.
     for (const taskId of new Set([...this.backgroundTasks, ...this.heldTasks])) this.stopTask(taskId);
     this.heldTasks.clear();
+    this.pendingTaskNotices.clear();
     const deferred = this.deferred;
     this.deferred = undefined;
     this.cancelDeferredTimer();
@@ -678,6 +689,7 @@ export class SessionBridge {
     for (const taskId of new Set([...this.backgroundTasks, ...this.heldTasks])) this.stopTask(taskId);
     this.backgroundTasks.clear();
     this.heldTasks.clear();
+    this.pendingTaskNotices.clear();
     this.deferred = undefined;
     this.cancelDeferredTimer();
     this.goalHold = undefined;
@@ -728,6 +740,7 @@ export class SessionBridge {
       // run: a held goal steps aside for it, and the run is promoted here when
       // `turn.started` did not already name the prompt id.
       this.yieldHoldToQueued(prompt.origin?.kind);
+      if (typeof prompt.promptId === 'string') this.pendingTaskNotices.delete(prompt.promptId);
       this.promoteQueued(prompt.promptId);
       // The same prompts the engine counts as undo anchors (its turnUndo.ts),
       // so a rewind drops exactly what the client was shown a cursor for.
@@ -743,6 +756,8 @@ export class SessionBridge {
       case 'turn.started': {
         this.turnActive = true;
         this.activeTurnId = event.turnId;
+        const startedPromptId = (event as { readonly promptId?: unknown }).promptId;
+        if (typeof startedPromptId === 'string') this.pendingTaskNotices.delete(startedPromptId);
         this.turnAssistantText = '';
         // A turn that started after a task ended owns the next stretch of work;
         // the grace timer must not settle the run behind its back.
@@ -895,7 +910,7 @@ export class SessionBridge {
           if (
             this.options.holdForTaskResults === true &&
             reason !== 'cancelled' &&
-            this.heldTasks.size > 0 &&
+            (this.heldTasks.size > 0 || this.pendingTaskNotices.size > 0) &&
             !this.hasQueuedRun()
           ) {
             this.deferred = { run, reason };
@@ -904,7 +919,11 @@ export class SessionBridge {
               sessionId: this.sessionId,
               turnId: event.turnId,
               tasks: [...this.heldTasks],
+              notices: [...this.pendingTaskNotices],
             });
+            // The result turn may be a moment away; the timer only covers a
+            // notification the engine never delivers.
+            this.settleWhenTasksDone();
             return;
           }
         }
@@ -934,6 +953,15 @@ export class SessionBridge {
         return;
       }
       case 'prompt.steered': {
+        // The engine queued an engine-started message for the next turn. A
+        // v1 run must stay open until that turn has delivered it, otherwise
+        // the client goes idle between the task ending and its result turn.
+        const ids = (event as { readonly promptIds?: unknown }).promptIds;
+        if (Array.isArray(ids)) {
+          for (const id of ids) {
+            if (typeof id === 'string' && id.startsWith('task:')) this.pendingTaskNotices.add(id);
+          }
+        }
         return;
       }
       case 'prompt.completed': {
@@ -1122,6 +1150,7 @@ export class SessionBridge {
     this.deferred = undefined;
     this.cancelDeferredTimer();
     this.heldTasks.clear();
+    this.pendingTaskNotices.clear();
   }
 
   /**
@@ -1183,7 +1212,9 @@ export class SessionBridge {
       return;
     }
     if (this.heldTasks.size > 0 || this.turnActive || this.deferredTimer !== undefined) return;
-    const grace = this.options.followUpGraceMs ?? TASK_FOLLOW_UP_GRACE_MS;
+    const grace = this.pendingTaskNotices.size > 0
+      ? TASK_NOTICE_GRACE_MS
+      : this.options.followUpGraceMs ?? TASK_FOLLOW_UP_GRACE_MS;
     this.deferredTimer = setTimeout(() => {
       this.deferredTimer = undefined;
       const pending = this.deferred;

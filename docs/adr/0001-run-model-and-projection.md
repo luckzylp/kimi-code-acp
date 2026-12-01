@@ -130,10 +130,12 @@ Rules:
      look idle (grey Send, no Stop) while the task and its result turn stream.
      The run therefore stays open until the turn that reports the task's
      result; while it waits, a prompt the user sends is steered and takes the
-     next turn, and a cancel stops the task. A short grace
-     (`TASK_FOLLOW_UP_GRACE_MS`) settles the run if that result turn never
-     arrives. Deliberate backgrounding (`run_in_background`) is excluded: the
-     model handed the turn back.
+     next turn, and a cancel stops the task. A task can also finish during a
+     result turn for an earlier task: its completion notice is queued for the
+     next turn, so the run stays open through that turn too. A short grace
+     (`TASK_FOLLOW_UP_GRACE_MS`, or `TASK_NOTICE_GRACE_MS` for a queued notice)
+     settles the run if the next turn never arrives. Deliberate backgrounding
+     (`run_in_background`) is excluded: the model handed the turn back.
    - **v2**: foreground state is explicit (`state_update`), so the prompt
      settles at the turn end and the result arrives as an engine turn with one
      note (rule 2). The task and tool card keep streaming; the client can send.

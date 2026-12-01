@@ -102,6 +102,10 @@ function foregroundCommand(overrides: { runInBackground?: boolean } = {}) {
   };
 }
 
+function promptSteered(promptId: string) {
+  return { type: 'prompt.steered', agentId: 'main', messageId: promptId, promptIds: [promptId], content: [] };
+}
+
 function turnStarted(turnId = 1, origin: Record<string, unknown> = { kind: 'user' }, promptId?: string) {
   return { type: 'turn.started', agentId: 'main', turnId, origin, prompt: 'do it', ...(promptId === undefined ? {} : { promptId }) };
 }
@@ -770,6 +774,49 @@ describe('a run and the background work its turn started', () => {
     emit(turnEnded());
     await sleep(10);
     expect(state.reason).toBe('end_turn');
+  });
+
+  it('v1 holds through a task notice queued during an earlier result turn', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true, followUpGraceMs: 20 });
+    const first = foregroundCommand();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted(1));
+    emit(first.started);
+    emit(first.taskStarted);
+    emit(turnEnded(1));
+    await sleep(10);
+    expect(state.reason).toBeUndefined();
+
+    // The first task reports: the engine starts a result turn for it.
+    emit(first.taskTerminated);
+    emit(promptSteered('task:call_1:completed'));
+    emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:call_1:completed'));
+    emit(turnPrompt(2, { kind: 'task', taskId: 'call_1' }, 'task:call_1:completed'));
+    // A second task finishes while that result turn is still running; its
+    // notice is queued for the next turn, so the run must survive this end.
+    emit({
+      type: 'tool.call.started',
+      agentId: 'main',
+      turnId: 2,
+      toolCallId: 'call_2',
+      name: 'Bash',
+      args: { command: 'make ci', timeout: 2 },
+      display: { kind: 'command', command: 'make ci' },
+    });
+    emit({ type: 'background.task.started', agentId: 'main', info: { taskId: 'call_2', kind: 'process', parentToolCallId: 'call_2', status: 'running' } });
+    emit({ type: 'background.task.terminated', agentId: 'main', info: { taskId: 'call_2', kind: 'process', parentToolCallId: 'call_2', status: 'completed' } });
+    emit(promptSteered('task:call_2:completed'));
+    emit(turnEnded(2));
+    await sleep(30);
+    expect(state.reason).toBeUndefined();
+
+    emit(turnStarted(3, { kind: 'task', taskId: 'call_2', status: 'completed' }, 'task:call_2:completed'));
+    emit(turnPrompt(3, { kind: 'task', taskId: 'call_2' }, 'task:call_2:completed'));
+    emit(turnEnded(3));
+    await bridge.flush();
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
   });
 
 });
