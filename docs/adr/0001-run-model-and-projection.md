@@ -315,7 +315,7 @@ The chain was re-validated on 2026-11-26 against `@moonshot-ai/kimi-code@2.8.1`
 | prompt content | `node scripts/e2e.mjs` | an image reaches the model request as a data URL, a linked markdown file is inlined |
 | cancel in a dialog | `node scripts/e2e.mjs` | cancelling with an open permission request settles the run as `cancelled` |
 | login wiring | `node scripts/e2e.mjs` | `initialize` advertises the terminal `login` method; unknown methods are rejected |
-| plan projection | `node scripts/e2e.mjs` | a `TodoList` call becomes a `plan` with completed/in_progress/pending entries |
+| plan projection | `node scripts/e2e.mjs` | a `TodoList` call becomes a `plan` with completed/in_progress/pending entries; emptying the list clears the plan, and an in_progress item is closed when the session goes idle |
 | goal / subagent cards | `node scripts/test.mjs` | unit tests cover card ids, lifecycle status mapping, budget text, subagent states |
 | wire contract | `node scripts/test.mjs` | every v1/v2 update, config option and handshake the adapter emits parses with the ACP SDK's zod schemas |
 | goal extension | `node scripts/e2e.mjs` | `_session/goal set` opens the goal card, `/goal status` reads it, `_session/goal clear` closes it |

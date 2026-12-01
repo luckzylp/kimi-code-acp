@@ -903,4 +903,72 @@ describe('a run and the background work its turn started', () => {
     expect(state.reason).toBe('end_turn');
   });
 
+  it('closes an in_progress plan item when the run ends', async () => {
+    const { bridge, emit, notifications } = bridgeWith();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit({
+      type: 'tool.call.started',
+      agentId: 'main',
+      turnId: 1,
+      toolCallId: 'todo_1',
+      name: 'TodoList',
+      args: { todos: [
+        { title: 'done step', status: 'done' },
+        { title: 'current step', status: 'in_progress' },
+        { title: 'later step', status: 'pending' },
+      ] },
+      display: { kind: 'todo_list', items: [
+        { title: 'done step', status: 'done' },
+        { title: 'current step', status: 'in_progress' },
+        { title: 'later step', status: 'pending' },
+      ] },
+    });
+    emit(turnEnded());
+    await bridge.flush();
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    const plans = notifications
+      .map((notification) => notification.update as { sessionUpdate?: string; entries?: Array<{ content: string; status: string }> })
+      .filter((update) => update.sessionUpdate === 'plan');
+    expect(plans.length).toBeGreaterThanOrEqual(2);
+    expect(plans.at(-1)?.entries).toEqual([
+      { content: 'done step', priority: 'medium', status: 'completed' },
+      { content: 'current step', priority: 'medium', status: 'completed' },
+      { content: 'later step', priority: 'medium', status: 'pending' },
+    ]);
+  });
+
+  it('clears the plan when the todo list is emptied', async () => {
+    const { bridge, emit, notifications } = bridgeWith();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit({
+      type: 'tool.call.started',
+      agentId: 'main',
+      turnId: 1,
+      toolCallId: 'todo_1',
+      name: 'TodoList',
+      args: { todos: [{ title: 'only step', status: 'in_progress' }] },
+      display: { kind: 'todo_list', items: [{ title: 'only step', status: 'in_progress' }] },
+    });
+    emit({
+      type: 'tool.call.started',
+      agentId: 'main',
+      turnId: 1,
+      toolCallId: 'todo_2',
+      name: 'TodoList',
+      args: { todos: [] },
+      display: { kind: 'todo_list', items: [] },
+    });
+    emit(turnEnded());
+    await bridge.flush();
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    const plans = notifications
+      .map((notification) => notification.update as { sessionUpdate?: string; entries?: unknown[] })
+      .filter((update) => update.sessionUpdate === 'plan');
+    expect(plans.at(-1)?.entries).toEqual([]);
+  });
+
 });

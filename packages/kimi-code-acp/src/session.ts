@@ -35,6 +35,7 @@ import {
   goalCleared,
   notice,
   planNotification,
+  type TodoLike,
   subagentAnnouncement,
   subagentCard,
   subagentSessionId,
@@ -249,6 +250,8 @@ export class SessionBridge {
   private activeTurnId: number | undefined;
   /** Assistant text of the turn in progress, for the first-turn title context. */
   private turnAssistantText = '';
+  /** The last todo list sent as the session plan, so idle can close it out. */
+  private lastPlan: TodoLike[] | undefined;
   /** Main-agent processes/subagents still running: cancel/close can stop them. */
   private readonly backgroundTasks = new Set<string>();
   /** Child agents currently running; their work keeps the v1 run open. */
@@ -841,10 +844,7 @@ export class SessionBridge {
         return;
       }
       case 'tool.call.started': {
-        if (event.display?.kind === 'todo_list') {
-          const plan = planNotification(this.options.sessionId, event.display.items);
-          if (plan !== null) void this.outbox.push(plan);
-        }
+        if (event.display?.kind === 'todo_list') this.publishPlan(event.display.items);
         this.toolCalls.started(event);
         this.lastEntity = { type: 'tool_call', toolCallId: acpToolCallId(event.turnId, event.toolCallId) };
         return;
@@ -1200,6 +1200,7 @@ export class SessionBridge {
     if (run.settled) return;
     run.settled = true;
     this.release(run);
+    if (reason === 'end_turn') this.finalizePlan();
     this.assistant.flushNow();
     this.thought.flushNow();
     void this.outbox.drain().then(() => {
@@ -1240,6 +1241,25 @@ export class SessionBridge {
     // as the turn end; remember it even if the notice arrives after.
     this.taskEndedSinceTurn = true;
     this.settleWhenTasksDone();
+  }
+
+  /** Publish a todo list as the session plan; an empty list clears it. */
+  private publishPlan(items: readonly TodoLike[]): void {
+    this.lastPlan = [...items];
+    void this.outbox.push(planNotification(this.options.sessionId, items));
+  }
+
+  /**
+   * A run is ending with no work left. An item still marked in_progress is
+   * not actually in progress once the session is idle; closing it keeps the
+   * client's plan from showing a spinner forever. Pending items stay pending.
+   */
+  private finalizePlan(): void {
+    const plan = this.lastPlan;
+    if (plan === undefined || !plan.some((item) => item.status === 'in_progress')) return;
+    this.publishPlan(
+      plan.map((item) => (item.status === 'in_progress' ? { ...item, status: 'done' } : item)),
+    );
   }
 
   /**

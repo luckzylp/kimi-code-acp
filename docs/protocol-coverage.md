@@ -110,7 +110,7 @@ for registry agents, or AIR moving to v2). Checklist:
 | `agent_thought_chunk` | implemented | same coalescing |
 | `tool_call` | implemented | title, kind, status, `rawInput`, diff content, readable-file locations, `_meta.terminal_info` |
 | `tool_call_update` | implemented | streamed arguments, status, result preview, `rawOutput`, `_meta.terminal_output` / `terminal_exit` |
-| `plan` | implemented | from the engine's `TodoList` display; replayed from history |
+| `plan` | implemented | from the engine's `TodoList` display; an emptied list clears it, and an `in_progress` item is closed when the session goes idle; replayed from history |
 | `available_commands_update` | implemented | only commands with no native ACP surface: goal, swarm, tower, compact, status, usage, title, undo, tasks, mcp, init, plus session skills. `/model`, `/effort`, `/plugins`, `/permission`, `/logout`, `/help`, `/plan`, `/yolo`, `/auto` and plugin commands are removed entirely — model/effort and modes live in the config pickers and `session/set_mode`, logout is the ACP `logout` request, help is the client's own; `/add-dir` stays callable but hidden |
 | `current_mode_update` | implemented | `session/set_mode` |
 | `config_option_update` | implemented | model / thinking / mode changes |

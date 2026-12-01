@@ -45,8 +45,11 @@ describe('planNotification', () => {
     });
   });
 
-  it('emits nothing for an empty list', () => {
-    expect(planNotification(SESSION, [])).toBeNull();
+  it('emits an empty plan to clear the previous one', () => {
+    expect(planNotification(SESSION, []).update).toMatchObject({
+      sessionUpdate: 'plan',
+      entries: [],
+    });
   });
 });
 

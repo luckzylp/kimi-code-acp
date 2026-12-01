@@ -46,8 +46,7 @@ export interface SubagentSpawnedLike {
 export function planNotification(
   sessionId: string,
   items: readonly TodoLike[],
-): SessionNotification | null {
-  if (items.length === 0) return null;
+): SessionNotification {
   return {
     sessionId,
     update: {
