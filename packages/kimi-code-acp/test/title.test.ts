@@ -827,7 +827,12 @@ describe('resolveTitleModel', () => {
       },
       defaultModel: 'a',
     } as never;
+    // No override: the session's current model.
+    expect(resolveTitleModel(config, 'a')).toMatchObject({ model: 'm-a' });
+    // An override that exists: that model.
     expect(resolveTitleModel(config, 'a', 'b')).toMatchObject({ model: 'm-b' });
+    // A typo: back to the session's model, never to another paid model.
+    expect(resolveTitleModel(config, 'a', 'no-such-alias')).toMatchObject({ model: 'm-a' });
   });
 
   it('does not silently switch to another model when the session model is unknown', () => {

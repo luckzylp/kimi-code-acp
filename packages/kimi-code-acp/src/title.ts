@@ -24,7 +24,7 @@
  *
  * ```
  * KIMI_ACP_TITLE_ENABLED=true        # default: follows auto_session_title
- * KIMI_ACP_TITLE_MODEL=deepseek/deepseek-chat   # optional alias; default: session model
+ * KIMI_ACP_TITLE_MODEL=<alias>       # optional; default: the session's current model
  * KIMI_ACP_TITLE_MAX_INPUT_BYTES=800
  * KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS=512  # a ceiling, not a spend: see TITLE_DEFAULTS
  * KIMI_ACP_TITLE_TIMEOUT_SECS=15

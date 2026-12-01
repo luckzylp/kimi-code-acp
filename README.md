@@ -77,23 +77,28 @@ The protocol suite pins the environment route end to end: the provider receives
 ### Session titles
 
 A new session shows a fallback from its first prompt and is titled once, after
-the first turn ends, with the session's own model. The one request carries the
-first prompt (≤800 UTF-8 bytes) plus the final assistant text of that turn
-(≤300 characters); a cancelled or failed first turn falls back to the prompt
-alone. The title request is configured through environment variables, so the
-adapter never reads or writes the engine's `config.toml` for it:
+the first turn ends. By default the one request goes to the model the session
+is using; `KIMI_ACP_TITLE_MODEL` names another model for it, e.g. a cheaper
+one. The request carries the first prompt (≤800 UTF-8 bytes) plus the final
+assistant text of that turn (≤300 characters); a cancelled or failed first turn
+falls back to the prompt alone. The title request is configured through
+environment variables, so the adapter never reads or writes the engine's
+`config.toml` for it:
 
 ```sh
 KIMI_ACP_TITLE_ENABLED=true                    # default: follows auto_session_title
-KIMI_ACP_TITLE_MODEL=deepseek/deepseek-chat    # optional; a configured [models] alias
+# KIMI_ACP_TITLE_MODEL=deepseek/deepseek-chat  # optional; a configured [models] alias.
+                                               # default: the session's current model
 KIMI_ACP_TITLE_MAX_INPUT_BYTES=800
 KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS=512           # a ceiling, not a spend — see below
 KIMI_ACP_TITLE_TIMEOUT_SECS=15
 ```
 
-A malformed value is ignored and the default applies. The model alias must
-exist in the engine's own `config.toml` (`[models.<alias>]`), as for any
-session model; only the adapter's knobs live in the environment.
+A malformed value is ignored and the default applies. `KIMI_ACP_TITLE_MODEL`
+must name an alias that exists in the engine's own `config.toml`
+(`[models.<alias>]`); an unknown alias is ignored with a warning and the
+session's model is used, so a typo never titles with an unintended model. Only
+the adapter's knobs live in the environment.
 
 The prompt asks for a **short, complete** title — ideally 28 characters or
 fewer, never more than 36, in the user's own language. It must state an action
@@ -145,7 +150,7 @@ verified end to end.** Present today:
   title is then frozen — later prompts never regenerate it — and a failure
   leaves the fallback in place. `auto_session_title = false` (or
   `KIMI_ACP_TITLE_ENABLED=false`) turns automatic titles off; `KIMI_ACP_TITLE_MODEL` can
-  name a cheaper model alias, and `KIMI_ACP_TITLE_MAX_INPUT_BYTES`,
+  name another model alias (the session's current model otherwise), and `KIMI_ACP_TITLE_MAX_INPUT_BYTES`,
   `KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS` and `KIMI_ACP_TITLE_TIMEOUT_SECS` tune the call. `/title <text>` sets a
   title outright, `/title` with no argument generates one on request, and
   `session/set_title` / the AIR `_session/rename` behave the same; a title the

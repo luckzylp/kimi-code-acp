@@ -166,8 +166,9 @@ for registry agents, or AIR moving to v2). Checklist:
   `KIMI_ACP_TITLE_ENABLED`, `KIMI_ACP_TITLE_MODEL`, `KIMI_ACP_TITLE_MAX_INPUT_BYTES`,
   `KIMI_ACP_TITLE_MAX_OUTPUT_TOKENS` and `KIMI_ACP_TITLE_TIMEOUT_SECS`
   environment variables can override `enabled`, choose a model (a configured
-  alias; the session model otherwise), and set the budgets. The adapter never
-  writes the engine's config.toml. `/title` with no argument generates from the first prompt
+  alias; the session's current model otherwise, with an unknown alias falling
+  back to it), and set the budgets. The adapter never writes the engine's
+  config.toml. `/title` with no argument generates from the first prompt
   on request (even when automatic titles are off), `/title <text>` sets one
   outright, and `session/set_title` / `_session/rename` set one too. A user
   rename wins: it cancels an in-flight generation and bumps its generation id,
