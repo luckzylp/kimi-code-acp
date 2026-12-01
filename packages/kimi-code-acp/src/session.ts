@@ -248,6 +248,8 @@ export class SessionBridge {
   private turnActive = false;
   /** The turn currently running, so a late end of it cannot settle a newer run. */
   private activeTurnId: number | undefined;
+  /** A turn the cancel already answered and is being stopped: its output is dropped. */
+  private cancelledTurnId: number | undefined;
   /** Assistant text of the turn in progress, for the first-turn title context. */
   private turnAssistantText = '';
   /** The last todo list sent as the session plan, so idle can close it out. */
@@ -775,6 +777,7 @@ export class SessionBridge {
       case 'turn.started': {
         this.turnActive = true;
         this.activeTurnId = event.turnId;
+        this.cancelledTurnId = undefined;
         const startedPromptId = (event as { readonly promptId?: unknown }).promptId;
         if (typeof startedPromptId === 'string') this.pendingTaskNotices.delete(startedPromptId);
         this.taskEndedSinceTurn = false;
@@ -797,6 +800,7 @@ export class SessionBridge {
             this.unownedTurnsAwaitingId.clear();
             this.stopOrphanTurn();
             cancelledTurn = true;
+            this.cancelledTurnId = event.turnId;
           } else if (typeof promptId === 'string' && this.cancelledRunAwaitingId !== undefined) {
             this.unownedTurnsAwaitingId.add(promptId);
             pendingId = true;
@@ -834,12 +838,33 @@ export class SessionBridge {
         return;
       }
       case 'assistant.delta': {
+        // Deltas can outlive their turn: a cancel answers the prompt before the
+        // engine has flushed the model stream, and those late chunks must not
+        // reach the client after the `session/prompt` response (ACP-CANCEL-002).
+        if (
+          !this.turnActive ||
+          this.cancelledTurnId === this.activeTurnId ||
+          this.run === undefined ||
+          this.run.settled
+        ) {
+          log.debug('acp: dropped assistant delta with no live run', { sessionId: this.sessionId });
+          return;
+        }
         // Bounded: a title only needs an excerpt of the first turn's answer.
         this.turnAssistantText = (this.turnAssistantText + event.delta).slice(0, 8_000);
         this.assistant.push(event.delta);
         return;
       }
       case 'thinking.delta': {
+        if (
+          !this.turnActive ||
+          this.cancelledTurnId === this.activeTurnId ||
+          this.run === undefined ||
+          this.run.settled
+        ) {
+          log.debug('acp: dropped thinking delta with no live run', { sessionId: this.sessionId });
+          return;
+        }
         this.thought.push(event.delta);
         return;
       }

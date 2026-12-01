@@ -31,6 +31,8 @@ export interface ClientCapabilities {
   readonly air: boolean;
   /** The client accepts `subagent_update` and child-session traffic (`subagents`). */
   readonly subagents: boolean;
+  /** `auth.terminal`: the client can open a terminal login flow. */
+  readonly authTerminal: boolean;
 }
 
 const NONE: ClientCapabilities = {
@@ -45,6 +47,7 @@ const NONE: ClientCapabilities = {
   compaction: false,
   air: false,
   subagents: false,
+  authTerminal: false,
 };
 
 type CapabilitiesCarrier =
@@ -53,6 +56,7 @@ type CapabilitiesCarrier =
       readonly session?: unknown;
       readonly fs?: { readonly readTextFile?: boolean; readonly writeTextFile?: boolean } | null | undefined;
       readonly elicitation?: { readonly form?: object | null } | null | undefined;
+      readonly auth?: { readonly terminal?: boolean } | null | undefined;
     }
   | null
   | undefined;
@@ -85,6 +89,7 @@ export function readClientCapabilities(capabilities: CapabilitiesCarrier): Clien
     compaction: session?.compaction != null,
     air: airExtension(capabilities) !== undefined,
     subagents: (capabilities as { subagents?: unknown } | null | undefined)?.subagents != null,
+    authTerminal: capabilities?.auth?.terminal === true,
   };
 }
 /**
@@ -95,11 +100,16 @@ export function readV2Capabilities(capabilities: unknown): ClientCapabilities {
   const record = (capabilities ?? {}) as Record<string, unknown>;
   const session = record['session'] as { readonly promptSuggestions?: unknown } | undefined;
   const elicitation = record['elicitation'] as { readonly form?: unknown } | undefined;
+  const auth = record['auth'] as { readonly terminal?: unknown } | undefined;
+  // The 1.3 draft spells terminal auth support as a boolean; the later draft
+  // uses an object. Accept either.
   return {
     ...NONE,
     promptSuggestions: session?.promptSuggestions != null,
     elicitationForm: elicitation?.form != null,
     // The v2 draft treats every session as subagent-capable.
     subagents: true,
+    authTerminal:
+      auth?.terminal === true || (typeof auth?.terminal === 'object' && auth?.terminal !== null),
   };
 }

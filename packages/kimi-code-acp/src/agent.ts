@@ -174,6 +174,44 @@ export interface V2ClientLike {
   request<Response = unknown>(method: string, params: unknown): Promise<Response>;
 }
 
+/** The engine's "no such session" error, from resume/load/fork/delete. */
+function isSessionNotFoundError(error: unknown): boolean {
+  const code = (error as { readonly code?: unknown } | null | undefined)?.code;
+  if (code === 'session.not_found') return true;
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return /\bsession\b[^.]*\bnot found\b|\bnot found\b[^.]*\bsession\b/i.test(message);
+}
+
+/** A rejected config value is a client error (-32602), not an internal one. */
+function isInvalidConfigValueError(error: unknown): boolean {
+  const record = error as { readonly code?: unknown; readonly message?: unknown } | null | undefined;
+  const code = record?.code;
+  if (
+    code === 'config.invalid' ||
+    code === 'model.config_invalid' ||
+    code === 'session.model_empty' ||
+    code === 'session.thinking_empty'
+  ) {
+    return true;
+  }
+  const message = typeof record?.message === 'string' ? record.message : '';
+  return /is not configured in config\.toml|unknown (model|thinking)|invalid (model|thinking)/i.test(message);
+}
+
+async function applyConfigValue(apply: () => Promise<void>): Promise<void> {
+  try {
+    await apply();
+  } catch (error) {
+    if (isInvalidConfigValueError(error)) {
+      throw RequestError.invalidParams(
+        undefined,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    throw error;
+  }
+}
+
 export interface AgentState {
   capabilities: ClientCapabilities;
   harness: KimiHarness | undefined;
@@ -273,6 +311,7 @@ export function initializeResponse(capabilities?: ClientCapabilities): Initializ
       : {};
   return {
     protocolVersion: PROTOCOL_VERSION,
+    agentInfo: { name: AGENT_NAME, title: 'kimi-code', version: VERSION },
     agentCapabilities: {
       loadSession: true,
       promptCapabilities: { image: true, embeddedContext: true },
@@ -293,7 +332,9 @@ export function initializeResponse(capabilities?: ClientCapabilities): Initializ
         title: {},
       },
     },
-    authMethods: [terminalAuthMethod()],
+    // A terminal login method is only legal when the client says it can open
+    // one: `clientCapabilities.auth.terminal` (ACP-AUTH-002).
+    authMethods: capabilities?.authTerminal === true ? [terminalAuthMethod()] : [],
     // The ACP steering extension: a client may inject into the running turn.
     _meta: { ...STEERING_CAPABILITY, ...air },
   };
@@ -556,13 +597,19 @@ async function availableCommands(session: KimiSession): Promise<AvailableCommand
 async function loadSession(state: AgentState, params: LoadSessionRequest): Promise<LoadSessionResponse> {
   const harness = await harnessOf(state);
   const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
-  const session = await harness.resumeSession({
-    id: params.sessionId,
-    replayTurnLimit: 200,
-    ...(params.additionalDirectories === undefined || params.additionalDirectories.length === 0
-      ? {}
-      : { additionalDirs: params.additionalDirectories }),
-  });
+  let session: Awaited<ReturnType<KimiHarness['resumeSession']>>;
+  try {
+    session = await harness.resumeSession({
+      id: params.sessionId,
+      replayTurnLimit: 200,
+      ...(params.additionalDirectories === undefined || params.additionalDirectories.length === 0
+        ? {}
+        : { additionalDirs: params.additionalDirectories }),
+    });
+  } catch (error) {
+    if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
+    throw error;
+  }
   if (bootstrap !== undefined) state.mcpBootstrap.set(session.id, bootstrap);
   const entry = await registerSession(state, session);
   keepExistingTitle(entry);
@@ -600,12 +647,18 @@ export async function resumeSession(
 ): Promise<ResumeSessionResponse> {
   const harness = await harnessOf(state);
   const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
-  const session = await harness.resumeSession({
-    id: params.sessionId,
-    ...(params.additionalDirectories === undefined || params.additionalDirectories.length === 0
-      ? {}
-      : { additionalDirs: params.additionalDirectories }),
-  });
+  let session: Awaited<ReturnType<KimiHarness['resumeSession']>>;
+  try {
+    session = await harness.resumeSession({
+      id: params.sessionId,
+      ...(params.additionalDirectories === undefined || params.additionalDirectories.length === 0
+        ? {}
+        : { additionalDirs: params.additionalDirectories }),
+    });
+  } catch (error) {
+    if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
+    throw error;
+  }
   if (bootstrap !== undefined) state.mcpBootstrap.set(session.id, bootstrap);
   const entry = await registerSession(state, session);
   keepExistingTitle(entry);
@@ -617,6 +670,11 @@ export async function resumeSession(
 
 /** `session/list`: the engine's session summaries for the client's picker. */
 export async function listSessions(state: AgentState, params: ListSessionsRequest): Promise<ListSessionsResponse> {
+  // This agent never paginates: it returns every matching session and no
+  // nextCursor. A cursor can therefore only be one we never issued.
+  if (params.cursor !== undefined && params.cursor !== null) {
+    throw RequestError.invalidParams(undefined, `unknown cursor: ${params.cursor}`);
+  }
   const harness = await harnessOf(state);
   const sessions = await harness.listSessions({
     ...(params.cwd === undefined || params.cwd === null ? {} : { workDir: params.cwd }),
@@ -648,7 +706,12 @@ export async function deleteSession(
   await closeMcpBootstrap(state, params.sessionId);
   await closeMcpBridges(state, params.sessionId);
   const harness = await harnessOf(state);
-  await harness.deleteSession(params.sessionId);
+  try {
+    await harness.deleteSession(params.sessionId);
+  } catch (error) {
+    // Deleting a session that is already gone is a no-op, not an error.
+    if (!isSessionNotFoundError(error)) throw error;
+  }
   log.info('acp: session deleted', { sessionId: params.sessionId });
   void notifyListChange(state, params.sessionId, { removed: true });
   return {};
@@ -668,9 +731,25 @@ export async function closeSession(state: AgentState, params: CloseSessionReques
 
 /** `session/fork`: a new engine session seeded from this one's history. */
 export async function forkSession(state: AgentState, params: ForkSessionRequest): Promise<ForkSessionResponse> {
+  // A cursor this session never issued must be rejected (-32602), not treated
+  // as if it had been omitted. Forking *at* a cursor is not implemented yet:
+  // a valid cursor forks the whole session.
+  const cursorId = params.cursorId ?? undefined;
+  if (cursorId !== undefined) {
+    const parent = state.sessions.get(params.sessionId);
+    if (parent === undefined || parent.bridge.rewindIndex(cursorId) === undefined) {
+      throw RequestError.invalidParams(undefined, `unknown cursor: ${cursorId}`);
+    }
+  }
   const harness = await harnessOf(state);
   const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
-  const forked = await harness.forkSession({ id: params.sessionId });
+  let forked: Awaited<ReturnType<KimiHarness['forkSession']>>;
+  try {
+    forked = await harness.forkSession({ id: params.sessionId });
+  } catch (error) {
+    if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
+    throw error;
+  }
   if (bootstrap !== undefined) state.mcpBootstrap.set(forked.id, bootstrap);
   const entry = await registerSession(state, forked);
   // A fork starts with the parent's conversation; it is not a new blank
@@ -685,7 +764,7 @@ export async function forkSession(state: AgentState, params: ForkSessionRequest)
 /** `session/set_mode`: permission mode + plan mode as one choice. */
 async function setMode(state: AgentState, params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
   const entry = state.sessions.get(params.sessionId);
-  if (entry === undefined) throw RequestError.invalidParams(undefined, 'unknown session');
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   const modeId = String(params.modeId);
   if (!isAcpModeId(modeId)) throw RequestError.invalidParams(undefined, `unknown mode: ${modeId}`);
   await applyModeAndUpdate(state, entry, modeId);
@@ -727,13 +806,13 @@ export async function setConfigOption(
   params: SetSessionConfigOptionRequest,
 ): Promise<SetSessionConfigOptionResponse> {
   const entry = state.sessions.get(params.sessionId);
-  if (entry === undefined) throw RequestError.invalidParams(undefined, 'unknown session');
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   const configId = params.configId;
   const value = typeof params.value === 'string' ? params.value : String(params.value);
   if (configId === 'model') {
-    await entry.session.setModel(value);
+    await applyConfigValue(() => entry.session.setModel(value));
   } else if (configId === 'thinking') {
-    await entry.session.setThinking(value as never);
+    await applyConfigValue(() => entry.session.setThinking(value as never));
   } else if (configId === 'mode') {
     if (!isAcpModeId(value)) throw RequestError.invalidParams(undefined, `unknown mode: ${value}`);
     await applyMode(entry.session, value);
@@ -760,7 +839,7 @@ export async function setConfigOption(
  */
 export async function steerRequest(state: AgentState, params: SteerRequest): Promise<SteerResponse> {
   const entry = state.sessions.get(params.sessionId);
-  if (entry === undefined) throw RequestError.invalidParams(undefined, 'unknown session');
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   const built = await buildPrompt(entry.session, params.prompt);
   if (built.parts.length === 0) throw RequestError.invalidParams(undefined, 'the steer has no content');
   if (!entry.bridge.isBusy()) {
@@ -865,7 +944,7 @@ export async function setTitleRequest(
   params: { sessionId: string; title: string },
 ): Promise<{ title: string }> {
   const entry = state.sessions.get(params.sessionId);
-  if (entry === undefined) throw RequestError.invalidParams(undefined, 'unknown session');
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   const title = params.title.trim();
   if (title.length === 0) {
     throw RequestError.invalidParams(undefined, 'title must not be empty');
@@ -888,7 +967,7 @@ export async function renameRequest(
   params: RenameRequest,
 ): Promise<Record<string, never>> {
   const entry = state.sessions.get(params.sessionId);
-  if (entry === undefined) throw RequestError.invalidParams(undefined, 'unknown session');
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   const harness = await harnessOf(state);
   await withTitleLock(entry, async () => {
     await harness.renameSession({ id: params.sessionId, title: params.title });
@@ -904,7 +983,7 @@ export async function rewindRequest(
   params: RewindRequest,
 ): Promise<RewindResponse> {
   const entry = state.sessions.get(params.sessionId);
-  if (entry === undefined) throw RequestError.invalidParams(undefined, 'unknown session');
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   if (entry.bridge.isBusy()) return { rewound: false, reason: 'busy' };
   const index = entry.bridge.rewindIndex(params.cursorId);
   if (index === undefined) {
@@ -925,7 +1004,7 @@ export async function rewindRequest(
 /** `_session/goal`: set or clear the session's goal (AIR extension). */
 export async function goalRequest(state: AgentState, params: GoalRequest): Promise<Record<string, never>> {
   const entry = state.sessions.get(params.sessionId);
-  if (entry === undefined) throw RequestError.invalidParams(undefined, 'unknown session');
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   if (params.action === 'set') {
     await entry.session.createGoal({ objective: params.objective, replace: true });
   } else {
@@ -1112,7 +1191,7 @@ export async function prompt(
   signal: AbortSignal,
 ): Promise<PromptResponse> {
   const entry = state.sessions.get(params.sessionId);
-  if (entry === undefined) throw RequestError.invalidParams(undefined, 'unknown session');
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   if (signal.aborted) return { stopReason: 'cancelled' };
   const built = await buildPrompt(entry.session, params.prompt);
   if (built.parts.length === 0) throw RequestError.invalidParams(undefined, 'the prompt has no content');

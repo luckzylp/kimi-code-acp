@@ -204,7 +204,10 @@ async function waitFor(predicate, timeoutMs, what) {
  */
 async function surfaceScenario() {
   await withAgent({ script: [{ kind: 'text', text: 'ok' }] }, async ({ agent, workDir }) => {
-    const init = await agent.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    const init = await agent.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { auth: { terminal: true } },
+    });
     const created = await agent.request('session/new', { cwd: workDir, mcpServers: [] });
     if (typeof created.sessionId !== 'string') throw new Error('session/new returned no sessionId');
     const ids = (created.configOptions ?? []).map((option) => option.id);
@@ -353,6 +356,7 @@ async function v2Scenario() {
     const init = await agent.request('initialize', {
       protocolVersion: 2,
       info: { name: 'zed-v2-test', version: '0.0.0' },
+      capabilities: { auth: { terminal: {} } },
     });
     if (init.protocolVersion !== 2) throw new Error(`v2 initialize answered ${String(init.protocolVersion)}`);
     if (init.info?.name === undefined) throw new Error('v2 initialize returned no agent info');

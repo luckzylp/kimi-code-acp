@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { readV2Capabilities } from '../src/capabilities';
 import { initializeResponse } from '../src/v2';
 import { stateUpdate, toV2ConfigOptions, toV2Updates } from '../src/v2-updates';
 
@@ -86,6 +87,16 @@ const v1Notifications: Record<string, unknown>[] = [
 describe('v2 wire contract', () => {
   it('initialize response matches the v2 schema', () => {
     expectValid(zod['zInitializeResponse'], initializeResponse(), 'initialize');
+  });
+
+  it('advertises a terminal auth method only when the client supports one', () => {
+    expect(initializeResponse().authMethods).toEqual([]);
+
+    const terminal = initializeResponse(readV2Capabilities({ auth: { terminal: true } }));
+    expect(terminal.authMethods).toEqual([
+      expect.objectContaining({ methodId: 'login', type: 'terminal' }),
+    ]);
+    expectValid(zod['zInitializeResponse'], terminal, 'initialize (terminal auth)');
   });
 
   it('new session and prompt responses match the v2 schema', () => {

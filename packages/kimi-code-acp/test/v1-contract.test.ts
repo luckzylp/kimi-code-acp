@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import { goalCard, notice, planNotification, subagentCard, subagentUpdate } from '../src/activity';
 import { initializeResponse } from '../src/agent';
+import { readClientCapabilities } from '../src/capabilities';
+import { VERSION } from '../src/version';
 
 type Schema = { safeParse: (value: unknown) => { success: boolean; error?: { issues: unknown } } };
 
@@ -119,6 +121,18 @@ const updates: Array<[string, Record<string, unknown>]> = [
 describe('v1 wire contract', () => {
   it('initialize response matches the v1 schema', () => {
     expectValid(zod['zInitializeResponse'], initializeResponse(), 'initialize');
+  });
+
+  it('advertises a terminal auth method only when the client supports one', () => {
+    const bare = initializeResponse();
+    expect(bare.agentInfo).toEqual({ name: 'kimi-acp', title: 'kimi-code', version: VERSION });
+    expect(bare.authMethods).toEqual([]);
+
+    const terminal = initializeResponse(readClientCapabilities({ auth: { terminal: true } }));
+    expect(terminal.authMethods).toEqual([
+      expect.objectContaining({ id: 'login', type: 'terminal' }),
+    ]);
+    expectValid(zod['zInitializeResponse'], terminal, 'initialize (terminal auth)');
   });
 
   it('providers/list response matches the v1 schema', () => {

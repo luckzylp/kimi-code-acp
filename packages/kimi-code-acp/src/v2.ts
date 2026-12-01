@@ -36,7 +36,7 @@ import {
 import { LOGIN_METHOD_ID } from './auth';
 import { GOAL_METHOD, parseGoalRequest } from './goal-extension';
 import { parseRewindRequest, REWIND_METHOD } from './rewind';
-import { readV2Capabilities } from './capabilities';
+import { readV2Capabilities, type ClientCapabilities } from './capabilities';
 import { log } from './log';
 import { listProviders } from './providers';
 import { McpBridge } from './mcp-bridge';
@@ -136,11 +136,11 @@ function initialize(state: AgentState, params: v2.InitializeRequest): v2.Initial
     client: params.info?.name,
     clientCapabilities: state.capabilities,
   });
-  return initializeResponse();
+  return initializeResponse(state.capabilities);
 }
 
 /** The v2 handshake payload, exported so contract tests can validate it. */
-export function initializeResponse(): v2.InitializeResponse {
+export function initializeResponse(capabilities?: ClientCapabilities): v2.InitializeResponse {
   return {
     protocolVersion: V2_PROTOCOL_VERSION,
     info: { name: AGENT_NAME, title: 'kimi-code', version: VERSION },
@@ -151,18 +151,26 @@ export function initializeResponse(): v2.InitializeResponse {
         fork: {},
         additionalDirectories: {},
       },
+      // `providers/list` is served read-only; without this flag the method is
+      // unadvertised and a client must get -32601.
+      providers: {},
     },
-    authMethods: [
-      {
-        // v2 names the identifier `methodId` (v1 called it `id`).
-        type: 'terminal',
-        methodId: LOGIN_METHOD_ID,
-        name: 'Login with Kimi account',
-        description: 'Open the device-code login flow in a terminal.',
-        args: ['login'],
-        env: {},
-      } as unknown as v2.AuthMethod,
-    ],
+    // A terminal login method is only legal when the client advertises
+    // `capabilities.auth.terminal` (ACP-AUTH-002).
+    authMethods:
+      capabilities?.authTerminal === true
+        ? [
+            {
+              // v2 names the identifier `methodId` (v1 called it `id`).
+              type: 'terminal',
+              methodId: LOGIN_METHOD_ID,
+              name: 'Login with Kimi account',
+              description: 'Open the device-code login flow in a terminal.',
+              args: ['login'],
+              env: {},
+            } as unknown as v2.AuthMethod,
+          ]
+        : [],
     _meta: { steering: { supported: true } },
   };
 }

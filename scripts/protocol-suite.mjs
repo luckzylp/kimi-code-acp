@@ -231,17 +231,25 @@ test('session/load and resume of an unknown id are rejected', async () => {
   });
 });
 
-test('session/fork and delete of an unknown id are rejected', async () => {
+test('session/fork of an unknown id is -32002 and delete is silent', async () => {
   await withAgent({ script: [] }, async ({ agent, workDir }) => {
     await boot(agent);
-    await expectReject(
-      agent.request('session/fork', { sessionId: 'session_missing', cwd: workDir, mcpServers: [] }, 10_000),
-      'session/fork of a missing session',
-    );
-    await expectReject(
-      agent.request('session/delete', { sessionId: 'session_missing' }, 10_000),
-      'session/delete of a missing session',
-    );
+    try {
+      await agent.request(
+        'session/fork',
+        { sessionId: 'session_missing', cwd: workDir, mcpServers: [] },
+        10_000,
+      );
+      throw new Error('expected session/fork of a missing session to be rejected');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.startsWith('-32002:')) {
+        throw new Error(`session/fork of a missing session should be -32002, got: ${message}`);
+      }
+    }
+    // ACP-DELETE-002: deleting a session that is already gone is a no-op.
+    const response = await agent.request('session/delete', { sessionId: 'session_missing' }, 10_000);
+    if (response === undefined) throw new Error('session/delete returned nothing');
   });
 });
 

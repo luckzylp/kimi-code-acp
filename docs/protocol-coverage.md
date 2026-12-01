@@ -15,16 +15,16 @@ advertised** — the capability flag is never set, so a client does not call it;
 
 | Method | Status | Where |
 | --- | --- | --- |
-| `initialize` | implemented | `src/agent.ts` — protocol v1, `loadSession: true`, prompt capabilities (image, embedded context), terminal `login` auth method |
+| `initialize` | implemented | `src/agent.ts` — protocol v1, `agentInfo`, `loadSession: true`, prompt capabilities (image, embedded context), and the terminal `login` method only when the client advertises `auth.terminal` |
 | `authenticate` | implemented | `src/auth.ts` — device-code flow; unknown method ids are rejected |
 | `logout` | implemented | `src/agent.ts` |
 | `providers/list`, `providers/set`, `providers/disable` | list implemented, mutation rejected | v1 **and** v2 serve `providers/list` from the engine's config; set/disable answer `invalidParams` because the engine exposes no safe live provider write |
 | `session/new` | implemented | `src/agent.ts` — `additionalDirectories`; `mcpServers` become session-local engine servers whose tools reach the model |
 | `session/load` | implemented | resume + replay in `src/replay.ts`; `mcpServers` are connected before the resumed session starts |
 | `session/resume` | implemented | bind without replay; `mcpServers` honoured
-| `session/fork` | implemented | `harness.forkSession`; `mcpServers` honoured
-| `session/list` | implemented | `harness.listSessions` |
-| `session/delete` | implemented | `harness.deleteSession` |
+| `session/fork` | implemented | `harness.forkSession`; `mcpServers` honoured; a `cursorId` this session never issued is rejected with `-32602` (forking *at* a cursor is not implemented, so a valid cursor forks the whole session) |
+| `session/list` | implemented | `harness.listSessions`; it never paginates, so any `cursor` is unissued and rejected with `-32602` |
+| `session/delete` | implemented | `harness.deleteSession`; deleting a session that is already gone succeeds silently |
 | `session/close` | implemented | disposes the bridge |
 | `session/set_mode` | implemented | default / plan / auto / yolo → planMode + permission |
 | `session/set_config_option` | implemented | model, thinking, mode |
@@ -53,7 +53,7 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 
 | v2 method / update | Status | Notes |
 | --- | --- | --- |
-| `initialize` | implemented | answers protocol 2 with `info`, session capabilities, terminal `authMethods` (`methodId`), `_meta.steering` |
+| `initialize` | implemented | answers protocol 2 with `info`, session capabilities, `_meta.steering`, and terminal `authMethods` (`methodId`) only when the client advertises `capabilities.auth.terminal` |
 | `session/new`, `resume`, `fork`, `list`, `delete`, `close` | implemented | delegated to the v1 session operations |
 | `session/prompt`, `session/cancel` | implemented | same run model; `state_update` running → idle around the run |
 | `session/set_config_option` | implemented | model / thinking / mode |
@@ -200,6 +200,12 @@ v1 handlers throw the 2.12 SDK's `RequestError`; the pinned v2 app only knows
 its own class, so the v2 boundary rebuilds the JSON-RPC error from
 `{code, message, data}`. Without that, a failing v2 request (logout,
 providers) surfaced as `-32603 Internal error`.
+
+A session-scoped request naming a session this connection does not know (or
+has closed) answers `-32002` with `data.sessionId` (`RequestError.sessionNotFound`),
+for `prompt`, `set_mode`, `set_config_option`, `load`, `resume` and `fork`;
+`delete` treats the same condition as success. A rejected model/thinking value
+is `-32602`, not `-32603`.
 
 ## Not verified here
 
