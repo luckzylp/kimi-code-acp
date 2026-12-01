@@ -34,8 +34,10 @@ export function prepareWorkspaceAdapter({ repoRoot, upstreamDir, toolchain }) {
     cpSync(from, join(target, entry), { recursive: true });
   }
   // The workspace gained a package: its importer must enter the lockfile, and
-  // the SDK has to be linked into the copy.
-  runPnpm(toolchain, ['install', ...pnpmStoreArgs()], { cwd: upstreamDir });
+  // the SDK has to be linked into the copy. The pristine tag's lockfile cannot
+  // contain that importer, and pnpm installs frozen by default in CI, so this
+  // install has to opt out of that default explicitly.
+  runPnpm(toolchain, ['install', '--no-frozen-lockfile', ...pnpmStoreArgs()], { cwd: upstreamDir });
   return target;
 }
 
