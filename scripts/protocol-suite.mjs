@@ -2505,24 +2505,24 @@ test('a prompt steered while a run is held by an auto-backgrounded command settl
         throw new Error('the prompt settled while the background command was still running');
       }
       // The client sends a second prompt while the first is held. The engine
-      // runs it as the next turn at once; it must answer with its own turn
-      // (ADR 0001, Decision 2, rule 5), not hang behind the first prompt.
+      // runs it as the next turn at once; that turn's own work ends, but the
+      // command is still running, so the v1 prompt stays open through the
+      // command's result turn. The first prompt settles when the second takes
+      // the session.
       const second = agent.beginRequest(
         'session/prompt',
         { sessionId, prompt: [{ type: 'text', text: 'and also summarise' }] },
-        30_000,
+        60_000,
       );
       const steered = await second.promise;
       if (steered.stopReason !== 'end_turn') throw new Error(`steered stopReason ${JSON.stringify(steered)}`);
       const result = await first.promise;
       if (result.stopReason !== 'end_turn') throw new Error(`first stopReason ${JSON.stringify(result)}`);
       if (!lastText(agent).includes('STEERED_ANSWER')) throw new Error('the steered turn did not stream');
-      // The hold gave way, so the command's result turn belongs to nobody: an
-      // engine turn after both prompts settled, introduced by its one note.
-      if (notes().length !== 0) throw new Error(`a note before the result turn: ${JSON.stringify(notes())}`);
+      // The result turn belongs to the second run, so it needs no note.
       await waitFor(() => lastText(agent).includes('The command finished'), 'the result turn', 30_000);
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
-      if (notes().length !== 1) throw new Error(`expected the result turn's note, got ${JSON.stringify(notes())}`);
+      if (notes().length !== 0) throw new Error(`unexpected continuation note: ${JSON.stringify(notes())}`);
     },
   );
 });

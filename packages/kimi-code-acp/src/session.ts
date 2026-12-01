@@ -210,6 +210,8 @@ export interface SessionBridgeOptions {
   readonly holdForTaskResults?: boolean;
   /** Grace before a finished task's result turn is expected (tests shrink it). */
   readonly followUpGraceMs?: number;
+  /** Grace for a task-completed notice the engine has not delivered (tests shrink it). */
+  readonly taskNoticeGraceMs?: number;
   /**
    * The engine reported a title the user set — including one set by another
    * client. It is final, so automatic title generation must stand down.
@@ -249,8 +251,12 @@ export class SessionBridge {
   private turnAssistantText = '';
   /** Main-agent processes/subagents still running: cancel/close can stop them. */
   private readonly backgroundTasks = new Set<string>();
-  /** v1: tasks that keep the live run open until their result turn. */
-  private readonly heldTasks = new Set<string>();
+  /** Child agents currently running; their work keeps the v1 run open. */
+  private readonly activeSubagents = new Set<string>();
+  /** Child agents with a live turn (swarm members may not emit subagent.*). */
+  private readonly activeChildTurns = new Set<string>();
+  /** A conversation compaction in progress. */
+  private compacting = false;
   /** Task-completed notifications queued by the engine, not yet in a turn. */
   private readonly pendingTaskNotices = new Set<string>();
   /**
@@ -632,10 +638,12 @@ export class SessionBridge {
     // Session-level, because a prompt settles at its turn end while the
     // command it backgrounded keeps running. Cancel must still stop it; the
     // run-level set covers a v1 hold that still owns the prompt.
-    for (const taskId of new Set([...this.backgroundTasks, ...this.heldTasks])) this.stopTask(taskId);
-    this.heldTasks.clear();
+    for (const taskId of this.backgroundTasks) this.stopTask(taskId);
     this.pendingTaskNotices.clear();
     this.taskEndedSinceTurn = false;
+    this.activeSubagents.clear();
+    this.activeChildTurns.clear();
+    this.compacting = false;
     const deferred = this.deferred;
     this.deferred = undefined;
     this.cancelDeferredTimer();
@@ -691,11 +699,13 @@ export class SessionBridge {
     this.assistant.flushNow();
     this.thought.flushNow();
     await this.outbox.drain();
-    for (const taskId of new Set([...this.backgroundTasks, ...this.heldTasks])) this.stopTask(taskId);
+    for (const taskId of this.backgroundTasks) this.stopTask(taskId);
     this.backgroundTasks.clear();
-    this.heldTasks.clear();
     this.pendingTaskNotices.clear();
     this.taskEndedSinceTurn = false;
+    this.activeSubagents.clear();
+    this.activeChildTurns.clear();
+    this.compacting = false;
     this.deferred = undefined;
     this.cancelDeferredTimer();
     this.goalHold = undefined;
@@ -844,6 +854,14 @@ export class SessionBridge {
         return;
       }
       case 'tool.updated': {
+        // A timed-out command is detached before its background.task.started
+        // may arrive. Record it now: the turn can end in the same tick, and
+        // the v1 hold must not miss the task it is waiting for.
+        const detachedTask = (event as { readonly detached?: unknown; readonly taskId?: unknown }).taskId;
+        if ((event as { readonly detached?: unknown }).detached === true && typeof detachedTask === 'string') {
+          this.backgroundTasks.add(detachedTask);
+          this.cancelDeferredTimer();
+        }
         this.toolCalls.updated(event);
         return;
       }
@@ -911,7 +929,7 @@ export class SessionBridge {
           if (
             this.options.holdForTaskResults === true &&
             reason !== 'cancelled' &&
-            (this.heldTasks.size > 0 || this.pendingTaskNotices.size > 0 || this.taskEndedSinceTurn) &&
+            this.sessionWorkActive() &&
             !this.hasQueuedRun()
           ) {
             this.deferred = { run, reason };
@@ -919,7 +937,9 @@ export class SessionBridge {
             log.info('acp: run waits for background work', {
               sessionId: this.sessionId,
               turnId: event.turnId,
-              tasks: [...this.heldTasks],
+              tasks: [...this.backgroundTasks],
+              subagents: [...this.activeSubagents],
+              compacting: this.compacting,
               notices: [...this.pendingTaskNotices],
             });
             // The result turn may be a moment away; the timer only covers a
@@ -984,7 +1004,17 @@ export class SessionBridge {
         // over, so a later steer must not see it as still running.
         this.turnActive = false;
         this.activeTurnId = undefined;
-        this.settle(run, turnStopReason(event.reason ?? 'completed', undefined));
+        const reason = turnStopReason(event.reason ?? 'completed', undefined);
+        // A v1 run already deferred to a background task's result turn is not
+        // answered by the prompt's own completion event; that event arrives
+        // right after turn.ended.
+        if (this.deferred?.run === run) return;
+        if (this.options.holdForTaskResults === true && reason !== 'cancelled' && this.sessionWorkActive()) {
+          this.deferred = { run, reason };
+          this.settleWhenTasksDone();
+          return;
+        }
+        this.settle(run, reason);
         return;
       }
       case 'prompt.aborted': {
@@ -1022,6 +1052,7 @@ export class SessionBridge {
         return;
       }
       case 'compaction.started': {
+        this.compacting = true;
         const instruction = event.instruction;
         if (this.options.compaction === true) {
           this.compactionId = randomUUID();
@@ -1041,6 +1072,8 @@ export class SessionBridge {
         return;
       }
       case 'compaction.completed': {
+        this.compacting = false;
+        this.settleWhenTasksDone();
         const result = event.result as
           | { readonly compactedCount?: number; readonly tokensBefore?: number; readonly tokensAfter?: number }
           | undefined;
@@ -1058,6 +1091,8 @@ export class SessionBridge {
         return;
       }
       case 'compaction.cancelled': {
+        this.compacting = false;
+        this.settleWhenTasksDone();
         if (this.options.compaction === true && this.compactionId !== undefined) {
           void this.outbox.push(
             compactionUpdate(this.options.sessionId, this.compactionId, 'cancelled'),
@@ -1069,6 +1104,8 @@ export class SessionBridge {
         return;
       }
       case 'compaction.blocked': {
+        this.compacting = false;
+        this.settleWhenTasksDone();
         const blocked =
           'Compaction is blocked by the current turn; retry when the turn is idle.';
         if (this.options.compaction === true && this.compactionId !== undefined) {
@@ -1111,8 +1148,7 @@ export class SessionBridge {
           run !== undefined &&
           !run.settled &&
           run.goal !== true &&
-          this.heldTasks.size === 0 &&
-          this.pendingTaskNotices.size === 0 &&
+          !this.sessionWorkActive() &&
           this.deferred === undefined
         ) {
           this.settle(run, 'end_turn');
@@ -1152,7 +1188,6 @@ export class SessionBridge {
     this.goalHold = undefined;
     this.deferred = undefined;
     this.cancelDeferredTimer();
-    this.heldTasks.clear();
     this.pendingTaskNotices.clear();
     this.taskEndedSinceTurn = false;
   }
@@ -1196,7 +1231,6 @@ export class SessionBridge {
       // wait for, whether the model asked for background execution or the
       // engine moved a timed-out command there. Holding it keeps the v1
       // composer in Stop/Queue state until its result turn.
-      this.heldTasks.add(taskId);
       // New work after a held turn end: the grace timer must not fire.
       this.cancelDeferredTimer();
       return;
@@ -1205,10 +1239,27 @@ export class SessionBridge {
     // The result turn starts at the next boundary, possibly in the same tick
     // as the turn end; remember it even if the notice arrives after.
     this.taskEndedSinceTurn = true;
-    if (this.heldTasks.delete(taskId)) this.settleWhenTasksDone();
+    this.settleWhenTasksDone();
   }
 
-  /** The last held task ended: settle once the result turn is not coming. */
+  /**
+   * Whether anything in the session still counts as work: a background task,
+   * a child agent, a compaction, or a task result the engine has not delivered
+   * in a turn yet. This is the same set upstream's `SessionActivityView`
+   * aggregates; a v1 prompt must stay open while any of it is true.
+   */
+  private sessionWorkActive(): boolean {
+    return (
+      this.backgroundTasks.size > 0 ||
+      this.activeSubagents.size > 0 ||
+      this.activeChildTurns.size > 0 ||
+      this.compacting ||
+      this.pendingTaskNotices.size > 0 ||
+      this.taskEndedSinceTurn
+    );
+  }
+
+  /** Some work ended: settle once the result turn is not coming. */
   private settleWhenTasksDone(): void {
     const hold = this.deferred;
     if (hold === undefined) return;
@@ -1217,17 +1268,35 @@ export class SessionBridge {
       this.cancelDeferredTimer();
       return;
     }
-    if (this.heldTasks.size > 0 || this.turnActive || this.deferredTimer !== undefined) return;
-    const grace = this.pendingTaskNotices.size > 0
-      ? TASK_NOTICE_GRACE_MS
-      : this.options.followUpGraceMs ?? TASK_FOLLOW_UP_GRACE_MS;
+    if (
+      this.backgroundTasks.size > 0 ||
+      this.activeSubagents.size > 0 ||
+      this.activeChildTurns.size > 0 ||
+      this.compacting ||
+      this.turnActive ||
+      this.deferredTimer !== undefined
+    ) {
+      return;
+    }
+    const grace =
+      this.pendingTaskNotices.size > 0 || this.taskEndedSinceTurn
+        ? this.options.taskNoticeGraceMs ?? TASK_NOTICE_GRACE_MS
+        : this.options.followUpGraceMs ?? TASK_FOLLOW_UP_GRACE_MS;
     this.deferredTimer = setTimeout(() => {
       this.deferredTimer = undefined;
       const pending = this.deferred;
       this.deferred = undefined;
       if (pending === undefined || pending.run.settled || this.run !== pending.run) return;
       // A turn that started meanwhile owns the end; `turn.ended` settles it.
-      if (this.heldTasks.size > 0 || this.turnActive) return;
+      if (
+        this.backgroundTasks.size > 0 ||
+        this.activeSubagents.size > 0 ||
+        this.activeChildTurns.size > 0 ||
+        this.compacting ||
+        this.turnActive
+      ) {
+        return;
+      }
       this.settle(pending.run, pending.reason);
       this.promoteQueued();
     }, grace);
@@ -1308,6 +1377,7 @@ export class SessionBridge {
     const announce = this.options.subagents === true;
     switch (event.type) {
       case 'subagent.spawned': {
+        this.activeSubagents.add(subagentId);
         void this.outbox.push(subagentCard(parentId, spawned));
         if (announce) {
           void this.outbox.push(
@@ -1322,6 +1392,7 @@ export class SessionBridge {
         return;
       }
       case 'subagent.started': {
+        this.activeSubagents.add(subagentId);
         void this.outbox.push(subagentUpdate(parentId, subagentId, 'in_progress', undefined));
         if (announce) {
           void this.outbox.push(subagentAnnouncement(parentId, subagentId, { state: { state: 'running' } }));
@@ -1329,6 +1400,7 @@ export class SessionBridge {
         return;
       }
       case 'subagent.completed': {
+        if (this.activeSubagents.delete(subagentId)) this.settleWhenTasksDone();
         const summary = event.resultSummary;
         void this.outbox.push(
           subagentUpdate(parentId, subagentId, 'completed', summary.length > 0 ? summary : 'Subagent finished.'),
@@ -1341,6 +1413,7 @@ export class SessionBridge {
         return;
       }
       case 'subagent.failed': {
+        if (this.activeSubagents.delete(subagentId)) this.settleWhenTasksDone();
         void this.outbox.push(subagentUpdate(parentId, subagentId, 'failed', event.error));
         if (announce) {
           void this.outbox.push(subagentAnnouncement(parentId, subagentId, { state: { state: 'idle' } }));
@@ -1348,6 +1421,7 @@ export class SessionBridge {
         return;
       }
       case 'subagent.cancelled': {
+        if (this.activeSubagents.delete(subagentId)) this.settleWhenTasksDone();
         void this.outbox.push(subagentUpdate(parentId, subagentId, 'failed', 'Subagent cancelled.'));
         if (announce) {
           void this.outbox.push(
@@ -1367,6 +1441,12 @@ export class SessionBridge {
    * For a client that declared `subagents`, text streams on the child's session.
    */
   private handleChildEvent(agentId: string, event: Event): void {
+    if (event.type === 'turn.started') { this.activeChildTurns.add(agentId); }
+    if (event.type === 'turn.ended') {
+      this.activeChildTurns.delete(agentId);
+      this.settleWhenTasksDone();
+    }
+
     if (this.options.subagents !== true) return;
     const childSessionId = subagentSessionId(this.options.sessionId, agentId);
     const messageId = (() => {

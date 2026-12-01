@@ -705,6 +705,12 @@ describe('a run and the background work its turn started', () => {
     expect(state.reason).toBeUndefined();
     expect(bridge.isBusy()).toBe(true);
 
+    // The engine's own prompt.completed arrives right after turn.ended; it
+    // must not answer a run that is holding for the task result.
+    emit({ type: 'prompt.completed', agentId: 'main', promptId: 'prompt_1', reason: 'completed' });
+    await sleep(10);
+    expect(state.reason).toBeUndefined();
+
     emit(command.taskTerminated);
     emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }));
     emit(turnPrompt(2, { kind: 'task', taskId: 'call_1' }));
@@ -716,7 +722,7 @@ describe('a run and the background work its turn started', () => {
   });
 
   it('v1 settles the hold if the result turn never arrives', async () => {
-    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true, followUpGraceMs: 5 });
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true, followUpGraceMs: 5, taskNoticeGraceMs: 5 });
     const command = foregroundCommand();
     const state = observe(bridge.prompt('do it') as Promise<string>);
     emit(turnStarted());
@@ -746,6 +752,18 @@ describe('a run and the background work its turn started', () => {
     expect(first.reason).toBe('end_turn');
     expect(second.reason).toBeUndefined();
     emit(turnEnded(2));
+    await sleep(10);
+    // The old task is still running: the new prompt's own turn is done, but
+    // the session is not, so the v1 prompt stays open for Stop/Queue.
+    expect(second.reason).toBeUndefined();
+    expect(bridge.isBusy()).toBe(true);
+
+    emit(command.taskTerminated);
+    emit(promptSteered('task:call_1:completed'));
+    emit(turnStarted(3, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:call_1:completed'));
+    emit(turnPrompt(3, { kind: 'task', taskId: 'call_1' }, 'task:call_1:completed'));
+    emit(turnEnded(3));
+    await bridge.flush();
     await sleep(10);
     expect(second.reason).toBe('end_turn');
   });
@@ -855,6 +873,34 @@ describe('a run and the background work its turn started', () => {
     await sleep(10);
     expect(state.reason).toBe('end_turn');
     expect(bridge.isBusy()).toBe(false);
+  });
+
+  it('v1 holds while a subagent is running', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true, followUpGraceMs: 5 });
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted(1));
+    emit({ type: 'subagent.spawned', agentId: 'main', subagentId: 'sub_1', subagentName: 'helper' });
+    emit(turnEnded(1));
+    await sleep(10);
+    expect(state.reason).toBeUndefined();
+
+    emit({ type: 'subagent.completed', agentId: 'main', subagentId: 'sub_1', resultSummary: 'done' });
+    await sleep(20);
+    expect(state.reason).toBe('end_turn');
+  });
+
+  it('v1 holds while a compaction is running', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true, followUpGraceMs: 5 });
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted(1));
+    emit({ type: 'compaction.started', agentId: 'main' });
+    emit(turnEnded(1));
+    await sleep(10);
+    expect(state.reason).toBeUndefined();
+
+    emit({ type: 'compaction.completed', agentId: 'main', result: { compactedCount: 1 } });
+    await sleep(20);
+    expect(state.reason).toBe('end_turn');
   });
 
 });

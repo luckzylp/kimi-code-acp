@@ -137,8 +137,11 @@ Rules:
      settles the run if the next turn never arrives. Deliberate backgrounding
      (`run_in_background`) is **not** excluded: a task the client can still
      stop or whose result the model waits for is still unfinished work, and
-     v1 has no other way to show it. A watcher that never exits therefore
-     keeps the prompt open until the user cancels.
+     v1 has no other way to show it. The same hold covers child-agent turns,
+     subagents and conversation compaction: v1 has one prompt and one
+     composer, so every kind of unfinished work must keep that prompt open.
+     A watcher that never exits therefore keeps the prompt open until the
+     user cancels.
    - **v2**: foreground state is explicit (`state_update`), so the prompt
      settles at the turn end and the result arrives as an engine turn with one
      note (rule 2). The task and tool card keep streaming; the client can send.
