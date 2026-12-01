@@ -135,5 +135,6 @@ const handshake = await verify();
 process.stderr.write(
   `[zed] installed ${(bytes / 1024 / 1024).toFixed(1)} MiB into ${targetBundle}\n` +
     `[zed] handshake ok: protocol ${handshake.protocolVersion}, loadSession ${handshake.agentCapabilities.loadSession}\n` +
+    `[zed] restart Zed (or the running kimi-code agent) so the new bundle is loaded; check /status for the adapter version\n` +
     `[zed] revert: cp ${upstreamBackup} ${targetBundle}\n`,
 );

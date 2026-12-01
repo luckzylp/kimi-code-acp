@@ -764,7 +764,7 @@ describe('a run and the background work its turn started', () => {
     expect(calls.stopped).toEqual(['call_1']);
   });
 
-  it('v1 does not hold for a run_in_background task', async () => {
+  it('v1 holds for a run_in_background task until it reports', async () => {
     const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
     const command = foregroundCommand({ runInBackground: true });
     const state = observe(bridge.prompt('do it') as Promise<string>);
@@ -772,6 +772,41 @@ describe('a run and the background work its turn started', () => {
     emit(command.started);
     emit(command.taskStarted);
     emit(turnEnded());
+    await sleep(10);
+    // The client asked for this work and can still stop it: keep the v1
+    // composer in Stop/Queue state while the task runs.
+    expect(state.reason).toBeUndefined();
+    expect(bridge.isBusy()).toBe(true);
+
+    emit(command.taskTerminated);
+    emit(promptSteered('task:call_1:completed'));
+    emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:call_1:completed'));
+    emit(turnPrompt(2, { kind: 'task', taskId: 'call_1' }, 'task:call_1:completed'));
+    emit(turnEnded(2));
+    await bridge.flush();
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+  });
+
+  it('v1 holds when a task ends in the same tick as the turn', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
+    const command = foregroundCommand();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit(command.taskStarted);
+    // The notice may arrive after turn.ended; the task-end flag alone holds.
+    emit(command.taskTerminated);
+    emit(turnEnded());
+    await sleep(10);
+    expect(state.reason).toBeUndefined();
+    expect(bridge.isBusy()).toBe(true);
+
+    emit(promptSteered('task:call_1:completed'));
+    emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:call_1:completed'));
+    emit(turnPrompt(2, { kind: 'task', taskId: 'call_1' }, 'task:call_1:completed'));
+    emit(turnEnded(2));
+    await bridge.flush();
     await sleep(10);
     expect(state.reason).toBe('end_turn');
   });

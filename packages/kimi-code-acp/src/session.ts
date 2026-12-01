@@ -253,8 +253,12 @@ export class SessionBridge {
   private readonly heldTasks = new Set<string>();
   /** Task-completed notifications queued by the engine, not yet in a turn. */
   private readonly pendingTaskNotices = new Set<string>();
-  /** Tool calls launched with `run_in_background`: the model returned control. */
-  private readonly backgroundCalls = new Set<string>();
+  /**
+   * A task ended since the current turn began. The engine starts the result
+   * turn at the next boundary; the flag covers a task that ends in the same
+   * tick as `turn.ended`, where the notice may not have been delivered yet.
+   */
+  private taskEndedSinceTurn = false;
   /** A goal run between its turns: it settles when the goal stops, not at a turn end. */
   private goalHold: GoalHold | undefined;
   /** A v1 run waiting for its background task's result turn. */
@@ -631,6 +635,7 @@ export class SessionBridge {
     for (const taskId of new Set([...this.backgroundTasks, ...this.heldTasks])) this.stopTask(taskId);
     this.heldTasks.clear();
     this.pendingTaskNotices.clear();
+    this.taskEndedSinceTurn = false;
     const deferred = this.deferred;
     this.deferred = undefined;
     this.cancelDeferredTimer();
@@ -690,6 +695,7 @@ export class SessionBridge {
     this.backgroundTasks.clear();
     this.heldTasks.clear();
     this.pendingTaskNotices.clear();
+    this.taskEndedSinceTurn = false;
     this.deferred = undefined;
     this.cancelDeferredTimer();
     this.goalHold = undefined;
@@ -758,6 +764,7 @@ export class SessionBridge {
         this.activeTurnId = event.turnId;
         const startedPromptId = (event as { readonly promptId?: unknown }).promptId;
         if (typeof startedPromptId === 'string') this.pendingTaskNotices.delete(startedPromptId);
+        this.taskEndedSinceTurn = false;
         this.turnAssistantText = '';
         // A turn that started after a task ended owns the next stretch of work;
         // the grace timer must not settle the run behind its back.
@@ -824,12 +831,6 @@ export class SessionBridge {
         return;
       }
       case 'tool.call.started': {
-        // `run_in_background` is the model handing the client back its turn
-        // (a servers/watchers case): that task must not hold the run open.
-        const args = event.args as { readonly run_in_background?: unknown } | null | undefined;
-        if (typeof args === 'object' && args !== null && args.run_in_background === true) {
-          this.backgroundCalls.add(event.toolCallId);
-        }
         if (event.display?.kind === 'todo_list') {
           const plan = planNotification(this.options.sessionId, event.display.items);
           if (plan !== null) void this.outbox.push(plan);
@@ -910,7 +911,7 @@ export class SessionBridge {
           if (
             this.options.holdForTaskResults === true &&
             reason !== 'cancelled' &&
-            (this.heldTasks.size > 0 || this.pendingTaskNotices.size > 0) &&
+            (this.heldTasks.size > 0 || this.pendingTaskNotices.size > 0 || this.taskEndedSinceTurn) &&
             !this.hasQueuedRun()
           ) {
             this.deferred = { run, reason };
@@ -1153,6 +1154,7 @@ export class SessionBridge {
     this.cancelDeferredTimer();
     this.heldTasks.clear();
     this.pendingTaskNotices.clear();
+    this.taskEndedSinceTurn = false;
   }
 
   /**
@@ -1183,7 +1185,6 @@ export class SessionBridge {
     if (info === undefined) return;
     const taskId = typeof info.taskId === 'string' ? info.taskId : undefined;
     if (taskId === undefined) return;
-    const parent = typeof info.parentToolCallId === 'string' ? info.parentToolCallId : undefined;
     if ((event.type as string) === 'background.task.started') {
       // Questions and other bookkeeping tasks are answered inside a live turn.
       if (info.kind !== 'process' && info.kind !== 'agent') return;
@@ -1191,16 +1192,19 @@ export class SessionBridge {
       if (this.options.holdForTaskResults !== true) return;
       const run = this.run;
       if (run === undefined || run.settled) return;
-      // The model asked for this one (`run_in_background`): it handed the
-      // turn back, so it must not hold the prompt.
-      if (parent !== undefined && this.backgroundCalls.has(parent)) return;
+      // Every main-agent process/subagent is work the user can still stop or
+      // wait for, whether the model asked for background execution or the
+      // engine moved a timed-out command there. Holding it keeps the v1
+      // composer in Stop/Queue state until its result turn.
       this.heldTasks.add(taskId);
       // New work after a held turn end: the grace timer must not fire.
       this.cancelDeferredTimer();
       return;
     }
     this.backgroundTasks.delete(taskId);
-    if (parent !== undefined) this.backgroundCalls.delete(parent);
+    // The result turn starts at the next boundary, possibly in the same tick
+    // as the turn end; remember it even if the notice arrives after.
+    this.taskEndedSinceTurn = true;
     if (this.heldTasks.delete(taskId)) this.settleWhenTasksDone();
   }
 

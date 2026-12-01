@@ -14,6 +14,7 @@
 import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable';
 import type { KimiHarness, Session as KimiSession } from '@moonshot-ai/kimi-code-sdk';
 
+import { VERSION } from './version';
 
 
 export interface CommandRuntime {
@@ -60,6 +61,7 @@ const STATUS: SlashCommandSpec = {
       : 0;
     return {
       text: [
+        `Adapter: kimi-code-acp ${VERSION}`,
         `Model: ${status.model ?? '(default)'}`,
         `Thinking: ${status.thinkingEffort}`,
         `Permission: ${status.permission}`,

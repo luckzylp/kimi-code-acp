@@ -258,6 +258,7 @@ export function createAgentApp(
 function initialize(state: AgentState, params: InitializeRequest): InitializeResponse {
   state.capabilities = readClientCapabilities(params.clientCapabilities);
   log.info('acp: initialize', {
+    version: VERSION,
     protocolVersion: params.protocolVersion,
     clientCapabilities: state.capabilities,
   });
@@ -353,7 +354,15 @@ export async function newSession(state: AgentState, params: NewSessionRequest): 
   // before an async config read could answer whether titles are enabled.
   entry.autoTitleEnabled = resolveTitleConfig(config, parseTitleSettings()).enabled;
   const { configOptions, modes } = await surface(state, session);
-  log.info('acp: session created', { sessionId: session.id, cwd: params.cwd, model });
+  log.info('acp: session created', {
+    version: VERSION,
+    sessionId: session.id,
+    cwd: params.cwd,
+    model,
+    // v1 holds a run through a background task's result turn, so the client
+    // keeps Stop/queue; v2 reports foreground state explicitly.
+    holdForTaskResults: state.v2Client === undefined,
+  });
   void notifyListChange(state, session.id);
   scheduleSurfaceUpdates(entry);
   return { sessionId: session.id, configOptions, modes };
@@ -580,7 +589,7 @@ async function loadSession(state: AgentState, params: LoadSessionRequest): Promi
   if (title !== undefined) await entry.bridge.publishSessionInfo(title);
   const { configOptions, modes } = await surface(state, session);
   scheduleSurfaceUpdates(entry);
-  log.info('acp: session loaded', { sessionId: params.sessionId, records: records.length });
+  log.info('acp: session loaded', { version: VERSION, sessionId: params.sessionId, records: records.length });
   return { configOptions, modes };
 }
 

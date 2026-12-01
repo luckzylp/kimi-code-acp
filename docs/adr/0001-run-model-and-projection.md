@@ -135,7 +135,10 @@ Rules:
      next turn, so the run stays open through that turn too. A short grace
      (`TASK_FOLLOW_UP_GRACE_MS`, or `TASK_NOTICE_GRACE_MS` for a queued notice)
      settles the run if the next turn never arrives. Deliberate backgrounding
-     (`run_in_background`) is excluded: the model handed the turn back.
+     (`run_in_background`) is **not** excluded: a task the client can still
+     stop or whose result the model waits for is still unfinished work, and
+     v1 has no other way to show it. A watcher that never exits therefore
+     keeps the prompt open until the user cancels.
    - **v2**: foreground state is explicit (`state_update`), so the prompt
      settles at the turn end and the result arrives as an engine turn with one
      note (rule 2). The task and tool card keep streaming; the client can send.
