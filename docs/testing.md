@@ -1,14 +1,16 @@
 # Testing the adapter
 
-Three layers, all reproducible from a clean checkout after `node scripts/upstream.mjs`:
+Four layers, all reproducible from a clean checkout after `node scripts/upstream.mjs`:
 
 | Layer | Command | What it proves |
 |---|---|---|
 | unit (vitest) | `node scripts/test.mjs` | pure projections: run model, tool cards, replay, commands, titles, v2 translation, wire-contract shapes |
-| end-to-end | `node scripts/e2e.mjs` | one real agent process per scenario: handshake, terminals, permissions, MCP, steering, config, v2 |
+| end-to-end | `node scripts/e2e.mjs` | one real agent process per scenario: handshake, terminals, permissions, MCP (stdio and ACP transport), steering, config, v2 |
 | protocol suite | `node scripts/protocol-suite.mjs [filter]` | the full ACP surface against a real engine and a fake provider, as Zed and AIR send it |
+| ACP TCK | `npm run tck` | the official external conformance suite for v1 and v2; both must be CONFORMANT |
 
 `npm run verify` runs typecheck → unit → build → smoke → e2e → protocol suite → pack.
+The TCK needs `uv` and the TCK checkout, so it runs as its own command and CI job.
 
 ## The protocol suite
 
@@ -25,12 +27,31 @@ node scripts/protocol-suite.mjs 'v2'
 The cases are grouped in `scripts/protocol-suite.mjs` by area (handshake,
 session lifecycle, prompt, permissions, terminals, MCP, goal, cursors/rewind,
 notices/compaction, AIR extensions, config/modes, commands, v2, transport
-robustness). Current count: **107 cases**.
+robustness). Current count: **108 cases**.
 
 Expected values are derived from the ACP v1/v2 schemas (the emitted payloads
 are parsed with the SDK's zod schemas in the contract tests) and from Zed
 1.29.3's client code, documented with source references in
 `docs/zed-acp-behavior.md`.
+
+## The ACP TCK
+
+The official [acp-tck](https://github.com/agentclientprotocol/acp-tck) drives the built bundle
+as a stdio subprocess, one fresh agent per case. `node scripts/tck.mjs` clones the checkout
+pinned in the script, installs it with `uv`, starts a fake provider and a throwaway
+`KIMI_CODE_HOME`, and runs v1 and v2. Reports land in `build/acp-tck/`.
+
+```sh
+node scripts/build.mjs
+npm run tck                     # v1 + v2
+npm run tck:v2                  # one suite
+node scripts/tck.mjs --suite 2 --filter prompt
+```
+
+Both suites must report `VERDICT: CONFORMANT`. A filtered run is judged by the selected
+requirements (no `FAIL`), not by the TCK's `NOT_TESTED` verdict. See `AGENTS.md` for the
+triage rules; the in-repo protocol suite should keep a case for every behavior the TCK
+exercises.
 
 ## Triage
 

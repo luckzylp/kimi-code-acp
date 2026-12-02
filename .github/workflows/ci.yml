@@ -48,3 +48,57 @@ jobs:
 
       - name: Package and install
         run: node scripts/pack.mjs
+
+  tck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      KIMI_PNPM_STORE_DIR: ${{ github.workspace }}/.pnpm-store
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Restore the pnpm store
+        uses: actions/cache@v6
+        with:
+          path: .pnpm-store
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('upstream.json') }}
+          restore-keys: pnpm-store-${{ runner.os }}-
+
+      - name: Fetch and install the pinned upstream tag
+        run: node scripts/upstream.mjs
+
+      - name: Build the bundle
+        run: node scripts/build.mjs
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | UV_VERSION=0.13.10 sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Cache uv
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/uv
+            ~/.local/share/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('scripts/tck.mjs') }}
+          restore-keys: uv-${{ runner.os }}-
+
+      - name: ACP TCK (v1 + v2)
+        run: node scripts/tck.mjs
+
+      - name: Upload the TCK report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acp-tck-report
+          path: build/acp-tck/*.json
+          if-no-files-found: warn

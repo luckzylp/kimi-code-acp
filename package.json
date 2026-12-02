@@ -18,6 +18,9 @@
     "pack": "node scripts/pack.mjs",
     "test": "node scripts/test.mjs",
     "test:protocol": "node scripts/protocol-suite.mjs",
+    "tck": "node scripts/tck.mjs",
+    "tck:v1": "node scripts/tck.mjs --suite 1",
+    "tck:v2": "node scripts/tck.mjs --suite 2",
     "sync:zed": "node scripts/install-zed.mjs",
     "check:boundary": "node scripts/check-boundary.mjs"
   }
