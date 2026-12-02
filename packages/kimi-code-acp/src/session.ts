@@ -302,6 +302,12 @@ export class SessionBridge {
    * turn, the cancelled prompt's own); the one whose id matches is the orphan.
    */
   private readonly unownedTurnsAwaitingId = new Set<string>();
+  /** Callbacks run when the turn is cancelled, so open client requests can close. */
+  private readonly cancelListeners = new Set<() => void>();
+  /** Client dialogs (permission, question) that currently block a steer. */
+  private userInputs = 0;
+  /** Steers waiting for the open dialogs to settle. */
+  private readonly userInputWaiters: Array<() => void> = [];
 
   constructor(private readonly options: SessionBridgeOptions) {
     this.outbox = new Outbox((notification) => options.send(notification as SessionNotification));
@@ -372,11 +378,17 @@ export class SessionBridge {
         ...(options.onFirstTurnText === undefined ? {} : { onFirstTurnText: options.onFirstTurnText }),
       };
       this.queuedRuns.push(run);
-      this.options.session.steer(input as string | PromptPart[], { promptId }).catch((error: unknown) => {
-        const index = this.queuedRuns.indexOf(run);
-        if (index !== -1) this.queuedRuns.splice(index, 1);
-        this.fail(run, error);
-      });
+      // Keep submission synchronous when no dialog is open: the engine names
+      // the prompt at the turn's first step, and the run must own its turn.
+      if (this.userInputs === 0) {
+        this.injectSteer(run, input, promptId);
+        return;
+      }
+      void (async () => {
+        await this.waitForUserInput();
+        if (run.settled || this.disposed) return;
+        this.injectSteer(run, input, promptId);
+      })();
     });
   }
 
@@ -456,8 +468,25 @@ export class SessionBridge {
     this.run = next;
   }
 
+  /** Send a queued run's prompt once it may be injected. */
+  private injectSteer(
+    run: Run,
+    input: string | readonly PromptPart[],
+    promptId: string,
+  ): void {
+    void this.options.session
+      .steer(input as string | PromptPart[], { promptId })
+      .catch((error: unknown) => {
+        const index = this.queuedRuns.indexOf(run);
+        if (index !== -1) this.queuedRuns.splice(index, 1);
+        this.fail(run, error);
+      });
+  }
+
   /** Inject a message into the running turn (ACP `_session/steering`). */
   async steer(parts: readonly PromptPart[]): Promise<void> {
+    if (this.userInputs > 0) await this.waitForUserInput();
+    if (this.disposed) throw new Error('session is closed');
     await this.options.session.steer(parts as PromptPart[]);
   }
 
@@ -734,11 +763,58 @@ export class SessionBridge {
   }
 
   /**
+   * Register a callback for a cancelled turn or a disposed bridge. The question
+   * handler uses it to cancel the elicitation still open on the client, so a
+   * stopped turn does not leave a dialog behind (`$/cancel_request`).
+   */
+  onCancel(listener: () => void): () => void {
+    this.cancelListeners.add(listener);
+    return () => this.cancelListeners.delete(listener);
+  }
+
+  private notifyCancel(): void {
+    for (const listener of this.cancelListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener must never keep a cancel from stopping the run.
+      }
+    }
+  }
+
+  /**
+   * Track a client dialog until `end` is called. Steering waits for it:
+   * injecting a message while the user is answering would make the answer
+   * arrive in a turn that has already moved on.
+   */
+  beginUserInput(): () => void {
+    if (this.disposed) return () => undefined;
+    this.userInputs += 1;
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.userInputs = Math.max(0, this.userInputs - 1);
+      if (this.userInputs === 0) this.releaseUserInputWaiters();
+    };
+  }
+
+  private releaseUserInputWaiters(): void {
+    for (const release of this.userInputWaiters.splice(0)) release();
+  }
+
+  private async waitForUserInput(): Promise<void> {
+    if (this.userInputs === 0) return;
+    await new Promise<void>((resolve) => this.userInputWaiters.push(resolve));
+  }
+
+  /**
    * Ask the engine to stop the run. The turn's `cancelled` outcome settles it;
    * a goal held between turns settles here. Cancel also stops every background
    * task the session started, including one whose prompt already settled.
    */
   cancel(): void {
+    this.notifyCancel();
     // A goal keeps relaunching continuations: cancel means stop it, not just
     // its current turn (ADR 0001, Decision 2, rule 7).
     if (this.run?.goal === true && !this.run.settled) {
@@ -808,6 +884,9 @@ export class SessionBridge {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.notifyCancel();
+    this.cancelListeners.clear();
+    this.releaseUserInputWaiters();
     this.unsubscribe();
     this.toolCalls.dispose();
     this.assistant.flushNow();

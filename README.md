@@ -265,8 +265,10 @@ verified end to end.** Present today:
   reverse RPC exists, so a dropped client terminal cannot pin a turn
 - **permissions**: `session/request_permission` with approve-once /
   approve-for-session / reject, mapped onto the engine's approval handler
-- **elicitation**: questions become `elicitation/create` forms when the client
-  supports them, and a choice-style permission request otherwise
+- **elicitation**: AskUserQuestion becomes one `elicitation/create` form for
+  all of its questions (titled options, multi-select, a per-question Other
+  field) when the client supports forms; without it the question is dismissed
+  and the model can ask in prose
 - client capability negotiation (`terminal_output`, `terminal_output_delta`,
   `elicitation.form`, `fs.*`), read once at `initialize`
 

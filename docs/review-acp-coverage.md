@@ -117,7 +117,7 @@
 |---|---|---|
 | `session/update` | ✅ | |
 | `session/request_permission` | ✅ | 选项 `allow_once`/`allow_always`/`reject_once`；approve_session → 引擎 `scope:'session'`（按 approval rule 记忆）。**不提供 `reject_always`**（引擎无负向会话规则）——合理 |
-| `elicitation/create` | ✅ form | AskUserQuestion → form；**url 模式未用** |
+| `elicitation/create` | ✅ form | AskUserQuestion → 一个 form 承载全部问题（titled `oneOf` + multi-select + 每题 Other），`toolCallId` 关联已展示的卡片；无 form 能力时该问题按 dismissed 返回、由模型改用正文提问（不再用 permission 冒充问题；SDK 边界无法透传 `NOT_IMPLEMENTED`）；取消时随 `$/cancel_request` 关闭。**url 模式未用** |
 | `fs/read_text_file` / `fs/write_text_file` | ❌ | 能力已读取（`fsRead/fsWrite`）但**从未调用**：文件读写全部由引擎本地完成。对本地 agent 合理；但意味着"客户端工作区 ≠ agent 工作区"的远程场景不支持 |
 | `terminal/create` / `output` / `wait_for_exit` / `kill` / `release` | ❌ | 只用 `_meta.terminal_*` 影子终端。ACP 规范的 terminal/* 方法（Claude Code ACP 对声明 `terminal` 能力的客户端会走）未实现（P2） |
 | `mcp/message` | ❌ v1 | v1 schema 里是 agent 方法不是 client 方法；MCP-over-ACP 仅在 v2 实现 |

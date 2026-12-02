@@ -94,7 +94,7 @@ in v2.
 | Method | Status | Notes |
 | --- | --- | --- |
 | `session/request_permission` | implemented | approve once / approve for session / reject |
-| `elicitation/create` | implemented | form mode when advertised; a choice-style permission request otherwise |
+| `elicitation/create` | implemented | AskUserQuestion: one form for all 1–4 questions, titled options with descriptions, multi-select, and a per-question Other field; the request names the visible tool call and is cancelled with `$/cancel_request` when the turn stops. Without form support the question is dismissed and the model can ask in prose (a permission prompt is not a question; the SDK cannot carry the engine's `NOT_IMPLEMENTED` error) |
 | `fs/read_text_file`, `fs/write_text_file` | not used | the engine reads and writes in-process (ADR Decision 3) |
 | `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | not used | command execution belongs to the engine; the client gets a display terminal through `_meta` (`terminal_info`, `terminal_output` or `terminal_output_delta`, `terminal_exit`) |
 | `mcp/message` | implemented | ACP-transport MCP servers (`type: "acp"`) send request-scoped messages through `McpOverAcpCaller`; server-initiated notifications reach the request's bridge. Client-declared stdio/HTTP servers run directly as session-local engine servers |

@@ -1145,9 +1145,317 @@ test('cancelling with an open permission dialog settles cancelled', async () => 
       const running = prompt(agent, sessionId, 'run it');
       await waitFor(() => pending.length > 0, 'the permission request');
       agent.notify('session/cancel', { sessionId });
+      await waitFor(
+        () => agent.notifications.some((message) => message.method === '$/cancel_request'),
+        'the permission request cancellation',
+      );
       pending[0]({ outcome: { outcome: 'cancelled' } });
       const response = await running;
       if (response.stopReason !== 'cancelled') throw new Error(`stopReason ${response.stopReason}`);
+    },
+  );
+});
+
+// --- questions -------------------------------------------------------------
+
+test('AskUserQuestion asks every question in one elicitation form', async () => {
+  await withAgent(
+    {
+      script: [
+        {
+          kind: 'tool',
+          id: 'call_question',
+          name: 'AskUserQuestion',
+          arguments: JSON.stringify({
+            questions: [
+              {
+                question: 'Which database?',
+                header: 'Database',
+                options: [
+                  { label: 'Postgres', description: 'Managed' },
+                  { label: 'SQLite', description: 'Embedded' },
+                ],
+                multi_select: false,
+              },
+              {
+                question: 'Which features?',
+                header: 'Features',
+                options: [{ label: 'Auth' }, { label: 'Billing' }, { label: 'Search' }],
+                multi_select: true,
+              },
+            ],
+          }),
+        },
+        { kind: 'text', text: 'thanks' },
+      ],
+    },
+    async ({ agent, provider, workDir }) => {
+      await boot(agent);
+      const forms = [];
+      agent.onRequest('elicitation/create', (params) => {
+        forms.push(params);
+        // Deliberately out of option order: the answer must be normalized.
+        return {
+          action: 'accept',
+          content: { q0: 'Postgres', q1: ['Search', 'Auth'], q1_other: 'Billing' },
+        };
+      });
+      const sessionId = await newSession(agent, workDir);
+      const response = await prompt(agent, sessionId, 'ask me', 180_000);
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+      if (forms.length !== 1) throw new Error(`expected one elicitation, got ${forms.length}`);
+      const form = forms[0];
+      if (form.mode !== 'form' || form.sessionId !== sessionId) {
+        throw new Error(`elicitation scope: ${JSON.stringify(form.mode)}`);
+      }
+      const properties = form.requestedSchema?.properties ?? {};
+      const keys = Object.keys(properties);
+      if (keys.join(',') !== 'q0,q0_other,q1,q1_other') {
+        throw new Error(`elicitation fields: ${keys.join(',')}`);
+      }
+      if (properties.q0?.oneOf?.length !== 2 || properties.q1?.type !== 'array') {
+        throw new Error('the form did not carry a single-select and a multi-select');
+      }
+      if (!form.message.includes('Which database?') || !form.message.includes('Which features?')) {
+        throw new Error('the form message lost the questions');
+      }
+      // The elicitation names the tool-call card the client already shows.
+      const card = updates(agent).find(
+        (update) => update.sessionUpdate === 'tool_call' && update.toolCallId === form.toolCallId,
+      );
+      if (card === undefined) throw new Error('the elicitation is not tied to the tool call');
+      if (agent.requestsOf('session/request_permission').length !== 0) {
+        throw new Error('a form-capable client was asked for permission');
+      }
+      const body = provider.requests.map((request) => request.body).join('\n');
+      if (!body.includes('Auth, Search, Billing')) {
+        throw new Error('the answers did not reach the model');
+      }
+    },
+  );
+});
+
+test('AskUserQuestion without form support dismisses instead of faking a permission', async () => {
+  await withAgent(
+    {
+      script: [
+        {
+          kind: 'tool',
+          id: 'call_question',
+          name: 'AskUserQuestion',
+          arguments: JSON.stringify({
+            questions: [
+              {
+                question: 'Which database?',
+                options: [{ label: 'Postgres' }, { label: 'SQLite' }],
+              },
+            ],
+          }),
+        },
+        { kind: 'text', text: 'I will ask in prose' },
+      ],
+    },
+    async ({ agent, provider, workDir }) => {
+      // No `elicitation.form`: there is no honest way to ask. A permission
+      // prompt is not a question (and may be auto-approved), so the tool must
+      // report the unsupported client and the model asks in prose instead.
+      await boot(agent, { capabilities: zedCapabilities({ elicitation: {} }) });
+      const sessionId = await newSession(agent, workDir);
+      const response = await prompt(agent, sessionId, 'ask me', 180_000);
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+      if (agent.requestsOf('elicitation/create').length !== 0) {
+        throw new Error('an elicitation was sent to a client without form support');
+      }
+      if (agent.requestsOf('session/request_permission').length !== 0) {
+        throw new Error('a question was asked as a permission prompt');
+      }
+      const body = provider.requests.map((request) => request.body).join('\n');
+      if (!body.includes('User dismissed the question without answering')) {
+        throw new Error('the model was not told the question went unanswered');
+      }
+    },
+  );
+});
+
+test('a rejected elicitation form dismisses the question without a permission retry', async () => {
+  await withAgent(
+    {
+      script: [
+        {
+          kind: 'tool',
+          id: 'call_question',
+          name: 'AskUserQuestion',
+          arguments: JSON.stringify({
+            questions: [
+              {
+                question: 'Which database?',
+                options: [{ label: 'Postgres' }, { label: 'SQLite' }],
+              },
+            ],
+          }),
+        },
+        { kind: 'text', text: 'I will ask in prose' },
+      ],
+    },
+    async ({ agent, provider, workDir }) => {
+      await boot(agent);
+      // A form-capable client that still rejects this form: the adapter must
+      // not silently pretend the user dismissed the question, and must not
+      // turn it into a permission prompt.
+      agent.onRequest('elicitation/create', () => Promise.reject(new Error('no forms today')));
+      const sessionId = await newSession(agent, workDir);
+      const response = await prompt(agent, sessionId, 'ask me', 180_000);
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+      if (agent.requestsOf('session/request_permission').length !== 0) {
+        throw new Error('a rejected form was retried as a permission prompt');
+      }
+      const body = provider.requests.map((request) => request.body).join('\n');
+      if (!body.includes('User dismissed the question without answering')) {
+        throw new Error('the model was not told the question went unanswered');
+      }
+    },
+  );
+});
+
+test('cancelling with an open question cancels the elicitation', async () => {
+  await withAgent(
+    {
+      script: [
+        {
+          kind: 'tool',
+          id: 'call_question',
+          name: 'AskUserQuestion',
+          arguments: JSON.stringify({
+            questions: [
+              { question: 'Which database?', options: [{ label: 'Postgres' }, { label: 'SQLite' }] },
+            ],
+          }),
+        },
+        { kind: 'text', text: 'never reached' },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      let settle;
+      agent.onRequest(
+        'elicitation/create',
+        () => new Promise((resolvePromise) => {
+          settle = resolvePromise;
+        }),
+      );
+      const sessionId = await newSession(agent, workDir);
+      const running = prompt(agent, sessionId, 'ask me');
+      await waitFor(() => agent.requestsOf('elicitation/create').length > 0, 'the elicitation');
+      agent.notify('session/cancel', { sessionId });
+      await waitFor(
+        () => agent.notifications.some((message) => message.method === '$/cancel_request'),
+        'the request cancellation',
+      );
+      // The client still answers; the agent has stopped waiting for it.
+      settle({ action: 'cancel' });
+      const response = await running;
+      if (response.stopReason !== 'cancelled') throw new Error(`stopReason ${response.stopReason}`);
+    },
+  );
+});
+
+test('v2 AskUserQuestion asks through elicitation/create', async () => {
+  await withAgent(
+    {
+      script: [
+        {
+          kind: 'tool',
+          id: 'call_question',
+          name: 'AskUserQuestion',
+          arguments: JSON.stringify({
+            questions: [
+              { question: 'Which database?', options: [{ label: 'Postgres' }, { label: 'SQLite' }] },
+            ],
+          }),
+        },
+        { kind: 'text', text: 'thanks' },
+      ],
+    },
+    async ({ agent, provider, workDir }) => {
+      await boot(agent, { protocolVersion: 2 });
+      agent.onRequest('elicitation/create', () => ({
+        action: 'accept',
+        content: { q0: 'SQLite' },
+      }));
+      const created = await agent.request('session/new', { cwd: workDir });
+      await agent.request(
+        'session/prompt',
+        { sessionId: created.sessionId, prompt: [{ type: 'text', text: 'ask me' }] },
+        60_000,
+      );
+      await waitFor(
+        () =>
+          updates(agent).some(
+            (update) => update.sessionUpdate === 'state_update' && update.state === 'idle',
+          ),
+        'v2 idle state',
+      );
+      const forms = agent.requestsOf('elicitation/create');
+      if (forms.length !== 1) throw new Error(`expected one v2 elicitation, got ${forms.length}`);
+      if (forms[0].sessionId !== created.sessionId) throw new Error('wrong v2 elicitation session');
+      const body = provider.requests.map((request) => request.body).join('\n');
+      if (!body.includes('SQLite')) throw new Error('the v2 answer did not reach the model');
+    },
+  );
+});
+
+test('v2 cancelling with an open question cancels the elicitation', async () => {
+  await withAgent(
+    {
+      script: [
+        {
+          kind: 'tool',
+          id: 'call_question',
+          name: 'AskUserQuestion',
+          arguments: JSON.stringify({
+            questions: [
+              { question: 'Which database?', options: [{ label: 'Postgres' }, { label: 'SQLite' }] },
+            ],
+          }),
+        },
+        { kind: 'text', text: 'never reached' },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      await boot(agent, { protocolVersion: 2 });
+      let settle;
+      agent.onRequest(
+        'elicitation/create',
+        () => new Promise((resolvePromise) => {
+          settle = resolvePromise;
+        }),
+      );
+      const created = await agent.request('session/new', { cwd: workDir });
+      await agent.request(
+        'session/prompt',
+        { sessionId: created.sessionId, prompt: [{ type: 'text', text: 'ask me' }] },
+        60_000,
+      );
+      await waitFor(
+        () => agent.requestsOf('elicitation/create').length > 0,
+        'the v2 elicitation',
+      );
+      agent.notify('session/cancel', { sessionId: created.sessionId });
+      await waitFor(
+        () => agent.notifications.some((message) => message.method === '$/cancel_request'),
+        'the v2 request cancellation',
+      );
+      settle({ action: 'cancel' });
+      await waitFor(
+        () =>
+          updates(agent).some(
+            (update) =>
+              update.sessionUpdate === 'state_update' &&
+              update.state === 'idle' &&
+              update.stopReason === 'cancelled',
+          ),
+        'v2 cancelled idle state',
+      );
     },
   );
 });

@@ -91,8 +91,11 @@ export function createV2App(state: AgentState): { app: v2.AgentApp } {
       mcp.context = connection.client;
       state.v2Client = {
         notify: (method, params) => connection.client.notify(method as never, params as never),
-        request: <Response>(method: string, params: unknown) =>
-          connection.client.request<Response>(method as never, params as never),
+        request: <Response>(
+          method: string,
+          params: unknown,
+          options?: { cancellationSignal?: AbortSignal; stopWaitingOnCancel?: boolean },
+        ) => connection.client.request<Response>(method as never, params as never, options as never),
       };
     })
     .onRequest('initialize', (context) => initialize(state, context.params))

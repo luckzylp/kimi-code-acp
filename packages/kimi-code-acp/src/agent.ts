@@ -143,8 +143,9 @@ import {
   type SteerRequest,
   type SteerResponse,
 } from './steering';
+import { questionAnswersFromElicitation, questionFormRequest } from './questions';
 import { displayTitle, SessionBridge } from './session';
-import { toolKind } from './tool-calls';
+import { acpToolCallId, toolKind } from './tool-calls';
 import { AGENT_NAME, VERSION } from './version';
 
 /** ACP protocol version this adapter speaks. Zed negotiates down from v2 on its own. */
@@ -179,7 +180,11 @@ interface SessionEntry {
 /** The v2 client connection, shared with `v2.ts` (notify/request only). */
 export interface V2ClientLike {
   notify(method: string, params: unknown): Promise<void>;
-  request<Response = unknown>(method: string, params: unknown): Promise<Response>;
+  request<Response = unknown>(
+    method: string,
+    params: unknown,
+    options?: { cancellationSignal?: AbortSignal; stopWaitingOnCancel?: boolean },
+  ): Promise<Response>;
 }
 
 /** The engine's "no such session" error, from resume/load/fork/delete. */
@@ -1187,6 +1192,11 @@ export async function logout(state: AgentState, _params: LogoutRequest): Promise
  * when the turn is cancelled while the dialog is open.
  */
 function wireApprovals(state: AgentState, bridge: SessionBridge, session: KimiSession): void {
+  const open = new Set<AbortController>();
+  bridge.onCancel(() => {
+    for (const controller of open) controller.abort();
+    open.clear();
+  });
   session.setApprovalHandler(async (request) => {
     const client = state.client;
     const v2 = state.v2Client;
@@ -1202,89 +1212,126 @@ function wireApprovals(state: AgentState, bridge: SessionBridge, session: KimiSe
       { optionId: 'approve_session', name: 'Approve for this session', kind: 'allow_always' as const },
       { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' as const },
     ];
-    const response =
-      client !== undefined
-        ? await client.request<RequestPermissionResponse, RequestPermissionRequest>(
-            methods.client.session.requestPermission,
-            { sessionId: bridge.sessionId, toolCall, options },
-          )
-        : await v2!.request<{ outcome: { outcome: string; optionId?: string } }>(
-            'session/request_permission',
-            {
-              sessionId: bridge.sessionId,
-              title: toolCall.title,
-              ...(toolCall.kind === 'execute'
-                ? { subject: { command: toolCall.title, cwd: session.workDir } }
-                : {}),
-              options,
-            },
-          );
-    const outcome = response.outcome as { outcome: string; optionId?: string } | undefined;
-    if (outcome === undefined || outcome.outcome === 'cancelled') return { decision: 'cancelled' };
-    if (outcome.optionId === 'approve_once') return { decision: 'approved' };
-    if (outcome.optionId === 'approve_session') return { decision: 'approved', scope: 'session' };
-    return { decision: 'rejected' };
+    const controller = new AbortController();
+    open.add(controller);
+    const endUserInput = bridge.beginUserInput();
+    const cancelOptions = {
+      cancellationSignal: controller.signal,
+      stopWaitingOnCancel: true,
+    };
+    try {
+      const response =
+        client !== undefined
+          ? await client.request<RequestPermissionResponse, RequestPermissionRequest>(
+              methods.client.session.requestPermission,
+              { sessionId: bridge.sessionId, toolCall, options },
+              cancelOptions,
+            )
+          : await v2!.request<{ outcome: { outcome: string; optionId?: string } }>(
+              'session/request_permission',
+              {
+                sessionId: bridge.sessionId,
+                title: toolCall.title,
+                ...(toolCall.kind === 'execute'
+                  ? { subject: { command: toolCall.title, cwd: session.workDir } }
+                  : {}),
+                options,
+              },
+              cancelOptions,
+            );
+      const outcome = response.outcome as { outcome: string; optionId?: string } | undefined;
+      if (outcome === undefined || outcome.outcome === 'cancelled') return { decision: 'cancelled' };
+      if (outcome.optionId === 'approve_once') return { decision: 'approved' };
+      if (outcome.optionId === 'approve_session') return { decision: 'approved', scope: 'session' };
+      return { decision: 'rejected' };
+    } catch (error) {
+      if (controller.signal.aborted) return { decision: 'cancelled' };
+      log.warn('acp: permission request failed; rejecting', {
+        sessionId: bridge.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { decision: 'rejected' };
+    } finally {
+      endUserInput();
+      open.delete(controller);
+    }
   });
 }
 
-/** The engine asks the user a question; ACP elicits a form, or a permission-style choice. */
+/**
+ * The engine asks the user a question; ACP carries it as a form elicitation.
+ *
+ * Every question travels in one form, keyed by index, with an "Other" text
+ * field per question. Without `elicitation.form` there is no way to ask: a
+ * permission prompt answers "allow/deny" and may be auto-approved, so the
+ * question is dismissed and the model can ask in prose. A cancel aborts the
+ * open request with `$/cancel_request` rather than leaving the dialog on screen.
+ */
 function wireQuestions(state: AgentState, bridge: SessionBridge, session: KimiSession): void {
+  const open = new Set<AbortController>();
+  bridge.onCancel(() => {
+    for (const controller of open) controller.abort();
+    open.clear();
+  });
   session.setQuestionHandler(async (request) => {
+    const questions = request.questions;
+    if (questions.length === 0) return null;
     const client = state.client;
-    const question = request.questions[0];
-    // v2 questions come from `elicitation/create`, whose form shape differs;
-    // until that is wired the engine's question tool is told there is no answer.
-    if (client === undefined || question === undefined) return null;
-    if (state.capabilities.elicitationForm) {
-      const labels = question.options.map((option) => option.label);
-      const response = await client.request<CreateElicitationResponse, CreateElicitationRequest>(
-        methods.client.elicitation.create,
-        {
-          sessionId: bridge.sessionId,
-          ...(request.toolCallId === undefined ? {} : { toolCallId: request.toolCallId }),
-          mode: 'form',
-          message: question.question,
-          requestedSchema: {
-            type: 'object',
-            properties: {
-              answer: {
-                type: 'string',
-                title: question.header ?? 'Answer',
-                ...(question.body === undefined ? {} : { description: question.body }),
-                ...(labels.length === 0 ? {} : { enum: labels }),
-              },
-            },
-            required: ['answer'],
-          },
-        },
-      );
-      if (response.action !== 'accept') return null;
-      const answer = (response.content as Record<string, unknown> | undefined)?.['answer'];
-      return typeof answer === 'string' ? { [question.question]: answer } : null;
-    }
-    if (question.options.length === 0) return null;
-    // No form support: ask as a choice, which every ACP client can render.
-    const response = await client.request<RequestPermissionResponse, RequestPermissionRequest>(
-      methods.client.session.requestPermission,
-      {
+    const v2 = state.v2Client;
+    if (client === undefined && v2 === undefined) return null;
+    // The SDK turns every handler error into `session.question_handler_error`
+    // and answers the engine with null, so the tool's own NOT_IMPLEMENTED path
+    // is unreachable from here. A permission prompt is not a question (it asks
+    // allow/deny and may be auto-approved), so leave the question dismissed and
+    // let the model ask in prose.
+    if (!state.capabilities.elicitationForm) {
+      log.warn('acp: the client cannot show questions; the question is dismissed', {
         sessionId: bridge.sessionId,
-        toolCall: {
-          toolCallId: `question:${request.id ?? 'unknown'}`,
-          title: question.question,
-          kind: 'other',
-          status: 'pending',
-        },
-        options: question.options.map((option, index) => ({
-          optionId: `option_${index}`,
-          name: option.label,
-          kind: 'allow_once' as const,
-        })),
-      },
-    );
-    if (response.outcome.outcome !== 'selected') return null;
-    const index = Number(response.outcome.optionId.replace('option_', ''));
-    const selected = question.options[index];
-    return selected === undefined ? null : { [question.question]: selected.label };
+      });
+      return null;
+    }
+    // Reference the card the client already shows, not the engine's internal
+    // tool-call id (the client knows the former).
+    const toolCallId =
+      bridge.pendingCall(request.toolCallId)?.toolCallId ??
+      (request.turnId === undefined
+        ? (request.toolCallId ?? 'ask-user')
+        : acpToolCallId(request.turnId, request.toolCallId ?? 'ask-user'));
+    const controller = new AbortController();
+    open.add(controller);
+    const endUserInput = bridge.beginUserInput();
+    const cancelOptions = {
+      cancellationSignal: controller.signal,
+      stopWaitingOnCancel: true,
+    };
+    try {
+      const params = questionFormRequest(bridge.sessionId, toolCallId, questions);
+      const response =
+        client !== undefined
+          ? await client.request<CreateElicitationResponse, CreateElicitationRequest>(
+              methods.client.elicitation.create,
+              params,
+              cancelOptions,
+            )
+          : await v2!.request<CreateElicitationResponse>(
+              'elicitation/create',
+              params,
+              cancelOptions,
+            );
+      return questionAnswersFromElicitation(questions, response);
+    } catch (error) {
+      if (controller.signal.aborted) return null;
+      // A client that advertised forms but cannot render this one gets the same
+      // answer as a client without the capability: a dismissed question.
+      log.warn('acp: elicitation/create failed; the question is dismissed', {
+        sessionId: bridge.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    } finally {
+      endUserInput();
+      open.delete(controller);
+    }
   });
 }
 
