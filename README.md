@@ -24,20 +24,38 @@ Zed replaces the package's compiled entry (`dist/main.mjs`), not its source.
 
 ## Install into Zed
 
-Zed's npx registry keeps kimi-code at
-`~/.local/share/zed/external_agents/registry/npx/kimi-code` (package.json,
-package-lock.json, node_modules). This repository ships a sync script that
-builds the adapter and replaces only that package's entry bundle:
+Zed keeps each registry agent's npx install under its data directory
+(`external_agents_dir` in `crates/paths/src/paths.rs`), at
+`external_agents/registry/npx/kimi-code`:
+
+| Platform | kimi-code install directory |
+| --- | --- |
+| Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/zed/external_agents/registry/npx/kimi-code` |
+| Linux, Zed from Flatpak | `~/.var/app/dev.zed.Zed/data/zed/external_agents/registry/npx/kimi-code` |
+| macOS | `~/Library/Application Support/Zed/external_agents/registry/npx/kimi-code` |
+| Windows | `%LOCALAPPDATA%\Zed\external_agents\registry\npx\kimi-code` |
+
+The sync script picks the directory for the platform it runs on, and on Linux
+also probes the Flatpak location. It builds the adapter and replaces only that
+package's entry bundle:
 
 ```sh
-npm run sync:zed              # build + install + handshake check
-node scripts/install-zed.mjs --skip-build
-node scripts/install-zed.mjs --target <another npx dir>
+npm run sync:zed                            # build + install + handshake check
+node scripts/install-zed.mjs --skip-build   # reuse the last build
+node scripts/install-zed.mjs --print-target # show the directory it would use
+node scripts/install-zed.mjs --target <dir> # the agent's npx dir, e.g. a WSL path
 ```
 
+The same commands work in PowerShell; `--target` takes that platform's path,
+for example `"$env:LOCALAPPDATA\Zed\external_agents\registry\npx\kimi-code"`.
+Set `ZED_EXTERNAL_AGENTS` to the `external_agents` directory to move the whole
+root: `/mnt/c/Users/<you>/AppData/Local/Zed/external_agents` when syncing from
+WSL, the data dir behind a custom `--user-data-dir`, or a remote host.
+
 The original bundle is kept beside it as `dist/main.mjs.upstream`, so reverting
-is one `cp`. Zed may re-download the registry package on an agent update; run
-the sync again afterwards.
+is one copy — the script prints the exact `cp` or `Copy-Item` command for your
+platform. Zed may re-download the registry package on an agent update; run the
+sync again afterwards.
 
 ## Custom API key
 

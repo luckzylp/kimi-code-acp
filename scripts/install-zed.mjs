@@ -2,14 +2,27 @@
 /**
  * Install this adapter into Zed's npx registry directory for kimi-code.
  *
- *   node scripts/install-zed.mjs            # target: ~/.local/share/zed/external_agents/registry/npx/kimi-code
- *   node scripts/install-zed.mjs --target <dir>
+ *   node scripts/install-zed.mjs                 # this platform's install dir
+ *   node scripts/install-zed.mjs --target <dir>  # the agent's npx dir, not npx/ itself
  *   node scripts/install-zed.mjs --skip-build
+ *   node scripts/install-zed.mjs --print-target  # resolve and print, then exit
+ *
+ * Zed derives the registry location from its data directory (see
+ * `external_agents_dir` in crates/paths/src/paths.rs) and keeps each registry
+ * agent in registry/npx/<id>, so kimi-code lives at:
+ *
+ *   Linux    ${FLATPAK_XDG_DATA_HOME:-${XDG_DATA_HOME:-~/.local/share}}/zed/external_agents/registry/npx/kimi-code
+ *   macOS    ~/Library/Application Support/Zed/external_agents/registry/npx/kimi-code
+ *   Windows  %LOCALAPPDATA%\Zed\external_agents\registry\npx\kimi-code
+ *
+ * On Linux the host-visible Flatpak location (~/.var/app/dev.zed.Zed/data) is
+ * probed when the default is absent. ZED_EXTERNAL_AGENTS overrides the
+ * external_agents directory for WSL, remote hosts, or a custom --user-data-dir.
  *
  * The directory keeps its npx-cache shape: package.json, package-lock.json and
  * node_modules/@moonshot-ai/kimi-code. Only the package's entry bundle
  * (dist/main.mjs) is replaced with ours; the original is kept next to it as
- * main.mjs.upstream so one cp reverts the install.
+ * main.mjs.upstream, so reverting is one copy.
  */
 import { spawn } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, statSync } from 'node:fs';
@@ -17,17 +30,20 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { zedAgentInstallDir, zedExternalAgentsDirs } from './lib/zed-paths.mjs';
+
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const defaultTarget = join(
-  homedir(),
-  '.local',
-  'share',
-  'zed',
-  'external_agents',
-  'registry',
-  'npx',
-  'kimi-code',
-);
+const AGENT_ID = 'kimi-code';
+
+function zedInstallDir() {
+  return zedAgentInstallDir({
+    platform: process.platform,
+    env: process.env,
+    home: homedir(),
+    agentId: AGENT_ID,
+    exists: existsSync,
+  });
+}
 
 function argument(name, fallback) {
   const index = process.argv.indexOf(name);
@@ -37,7 +53,11 @@ function argument(name, fallback) {
   return value;
 }
 
-const target = resolve(argument('--target', defaultTarget));
+const target = resolve(argument('--target', zedInstallDir()));
+if (process.argv.includes('--print-target')) {
+  process.stdout.write(`${target}\n`);
+  process.exit(0);
+}
 const skipBuild = process.argv.includes('--skip-build');
 const ourBundle = join(repoRoot, 'packages', 'kimi-code-acp', 'dist', 'main.mjs');
 const packageDir = join(target, 'node_modules', '@moonshot-ai', 'kimi-code');
@@ -45,6 +65,21 @@ const targetBundle = join(packageDir, 'dist', 'main.mjs');
 
 function fail(message) {
   process.stderr.write(`[zed] ${message}\n`);
+  process.exit(1);
+}
+
+/** Fail with the per-platform candidates, since the install dir is easy to miss. */
+function failWithLocations(message) {
+  process.stderr.write(`[zed] ${message}\n`);
+  process.stderr.write('[zed] Zed keeps kimi-code under its data directory at registry/npx/kimi-code:\n');
+  const bases = zedExternalAgentsDirs({ platform: process.platform, env: process.env, home: homedir() });
+  for (const base of bases) {
+    process.stderr.write(`[zed]   ${join(base, 'registry', 'npx', AGENT_ID)}\n`);
+  }
+  process.stderr.write(
+    '[zed] open the kimi-code agent in Zed once so its npx install exists, then re-run this\n' +
+      '[zed] script; or pass --target <that directory>.\n',
+  );
   process.exit(1);
 }
 
@@ -98,10 +133,10 @@ async function verify() {
 }
 
 if (!existsSync(join(target, 'package.json'))) {
-  fail(`${target} is not an npx install (no package.json)`);
+  failWithLocations(`${target} is not an npx install (no package.json)`);
 }
 if (!existsSync(targetBundle)) {
-  fail(`${target} has no node_modules/@moonshot-ai/kimi-code/dist/main.mjs`);
+  failWithLocations(`${target} has no node_modules/@moonshot-ai/kimi-code/dist/main.mjs`);
 }
 
 if (!skipBuild) {
@@ -129,12 +164,17 @@ if (!existsSync(upstreamBackup)) {
 }
 
 copyFileSync(ourBundle, targetBundle);
-chmodSync(targetBundle, 0o755);
+// chmod only toggles the read-only bit on Windows; the executable bit matters on POSIX.
+if (process.platform !== 'win32') chmodSync(targetBundle, 0o755);
 
 const handshake = await verify();
+const revert =
+  process.platform === 'win32'
+    ? `Copy-Item '${upstreamBackup}' '${targetBundle}' -Force`
+    : `cp '${upstreamBackup}' '${targetBundle}'`;
 process.stderr.write(
   `[zed] installed ${(bytes / 1024 / 1024).toFixed(1)} MiB into ${targetBundle}\n` +
     `[zed] handshake ok: protocol ${handshake.protocolVersion}, loadSession ${handshake.agentCapabilities.loadSession}\n` +
     `[zed] restart Zed (or the running kimi-code agent) so the new bundle is loaded; check /status for the adapter version\n` +
-    `[zed] revert: cp ${upstreamBackup} ${targetBundle}\n`,
+    `[zed] revert: ${revert}\n`,
 );
