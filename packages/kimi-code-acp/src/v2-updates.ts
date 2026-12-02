@@ -108,10 +108,30 @@ export function toV2Updates(notification: SessionNotification): V2Update[] {
         },
       ];
     }
+    case 'available_commands_update': {
+      const commands = Array.isArray(update['availableCommands'])
+        ? (update['availableCommands'] as Record<string, unknown>[])
+        : [];
+      return [
+        {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: commands.map((command) => {
+            const input = command['input'] as { hint?: unknown } | undefined;
+            return {
+              type: 'command',
+              name: command['name'],
+              description: command['description'],
+              ...(typeof input?.hint === 'string'
+                ? { input: { type: 'text', hint: input.hint } }
+                : {}),
+            };
+          }),
+        },
+      ];
+    }
     case 'notice':
     case 'compaction_update':
     case 'prompt_suggestions_update':
-    case 'available_commands_update':
     case 'session_info_update':
     case 'usage_update':
       return [{ sessionUpdate: update['sessionUpdate'], ...rest(update) }];
@@ -133,8 +153,13 @@ export function toV2ConfigOptions(options: readonly Record<string, unknown>[]): 
 }
 
 /** Foreground state updates: v2 clients learn a turn ended from these. */
-export function stateUpdate(state: 'running' | 'idle' | 'requires_action'): V2Update {
-  return { sessionUpdate: 'state_update', state };
+export function stateUpdate(
+  state: 'running' | 'idle' | 'requires_action',
+  stopReason?: string,
+): V2Update {
+  return state === 'idle'
+    ? { sessionUpdate: 'state_update', state, stopReason: stopReason ?? 'end_turn' }
+    : { sessionUpdate: 'state_update', state };
 }
 
 function terminalInfo(meta: Record<string, unknown> | undefined): { id: string; cwd?: string } | undefined {

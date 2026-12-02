@@ -72,6 +72,7 @@ import {
   type RenameRequest,
 } from './air-extension';
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 
 import { LOGIN_METHOD_ID, terminalAuthMethod } from './auth';
 import {
@@ -220,12 +221,14 @@ export interface AgentState {
   v2Client: V2ClientLike | undefined;
   /** Bootstrap sessions holding client-declared MCP servers alive, by ACP session. */
   readonly mcpBootstrap: Map<string, KimiSession>;
-  /** MCP-over-ACP bridges by their connection id (client-initiated messages). */
-  readonly mcpBridges: Map<string, McpBridge>;
   /** AIR `_session/list` subscriptions by id. */
   readonly listSubscriptions: Map<string, { readonly cwd: string }>;
   /** MCP-over-ACP bridges owned by an ACP session. */
   readonly mcpSessionBridges: Map<string, McpBridge[]>;
+  /** v2 `idempotencyKey` → inserted user message id, per session. */
+  readonly v2PromptKeys: Map<string, Map<string, string>>;
+  /** Sessions deleted on this connection; the engine index can lag a beat. */
+  readonly deletedSessions: Set<string>;
 }
 
 export function createAgentState(): AgentState {
@@ -236,8 +239,9 @@ export function createAgentState(): AgentState {
     client: undefined,
     v2Client: undefined,
     mcpBootstrap: new Map(),
-    mcpBridges: new Map(),
     mcpSessionBridges: new Map(),
+    v2PromptKeys: new Map(),
+    deletedSessions: new Set(),
     listSubscriptions: new Map(),
   };
 }
@@ -365,6 +369,31 @@ async function surface(
       })) as SessionModeState['availableModes'],
     },
   };
+}
+
+/** The stored title/timestamp for a registered session, for v2 session_info_update. */
+export function sessionInfo(
+  state: AgentState,
+  sessionId: string,
+): { title?: string; updatedAt: string } | undefined {
+  const entry = state.sessions.get(sessionId);
+  const summary = entry?.session.summary;
+  if (summary === undefined) return undefined;
+  const title = displayTitle(summary);
+  return {
+    ...(title === undefined ? {} : { title }),
+    updatedAt: new Date(summary.updatedAt).toISOString(),
+  };
+}
+
+/** The config pickers for an already-registered session, for v2 responses. */
+export async function sessionSurface(
+  state: AgentState,
+  sessionId: string,
+): Promise<{ configOptions: SessionConfigOption[]; modes: SessionModeState } | undefined> {
+  const entry = state.sessions.get(sessionId);
+  if (entry === undefined) return undefined;
+  return surface(state, entry.session);
 }
 
 export async function newSession(state: AgentState, params: NewSessionRequest): Promise<NewSessionResponse> {
@@ -508,6 +537,7 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
   if (client === undefined && v2 === undefined) {
     throw RequestError.internalError(undefined, 'ACP connection is not bound');
   }
+  state.deletedSessions.delete(session.id);
   const existing = state.sessions.get(session.id);
   if (existing !== undefined) return existing;
   let entry: SessionEntry | undefined;
@@ -594,7 +624,7 @@ async function availableCommands(session: KimiSession): Promise<AvailableCommand
  * `session/load`: resume the engine session and replay its persisted history
  * as the same updates a live turn produces, before the response.
  */
-async function loadSession(state: AgentState, params: LoadSessionRequest): Promise<LoadSessionResponse> {
+export async function loadSession(state: AgentState, params: LoadSessionRequest): Promise<LoadSessionResponse> {
   const harness = await harnessOf(state);
   const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
   let session: Awaited<ReturnType<KimiHarness['resumeSession']>>;
@@ -675,21 +705,26 @@ export async function listSessions(state: AgentState, params: ListSessionsReques
   if (params.cursor !== undefined && params.cursor !== null) {
     throw RequestError.invalidParams(undefined, `unknown cursor: ${params.cursor}`);
   }
+  if (params.cwd !== undefined && params.cwd !== null && !isAbsolute(params.cwd)) {
+    throw RequestError.invalidParams(undefined, `cwd must be absolute: ${params.cwd}`);
+  }
   const harness = await harnessOf(state);
   const sessions = await harness.listSessions({
     ...(params.cwd === undefined || params.cwd === null ? {} : { workDir: params.cwd }),
   });
   return {
-    sessions: sessions.map((summary) => {
-      // A listed summary carries no `titleKind`: the placeholder is told by its text.
-      const title = displayTitle(summary);
-      return {
-        sessionId: summary.id,
-        cwd: summary.workDir,
-        ...(title === undefined ? {} : { title }),
-        updatedAt: new Date(summary.updatedAt).toISOString(),
-      };
-    }),
+    sessions: sessions
+      .filter((summary) => !state.deletedSessions.has(summary.id))
+      .map((summary) => {
+        // A listed summary carries no `titleKind`: the placeholder is told by its text.
+        const title = displayTitle(summary);
+        return {
+          sessionId: summary.id,
+          cwd: summary.workDir,
+          ...(title === undefined ? {} : { title }),
+          updatedAt: new Date(summary.updatedAt).toISOString(),
+        };
+      }),
   };
 }
 
@@ -712,6 +747,8 @@ export async function deleteSession(
     // Deleting a session that is already gone is a no-op, not an error.
     if (!isSessionNotFoundError(error)) throw error;
   }
+  // The engine's index can lag the delete; keep the session out of `list`.
+  state.deletedSessions.add(params.sessionId);
   log.info('acp: session deleted', { sessionId: params.sessionId });
   void notifyListChange(state, params.sessionId, { removed: true });
   return {};
@@ -1539,27 +1576,11 @@ export function cancel(state: AgentState, params: CancelNotification): void {
   state.sessions.get(params.sessionId)?.bridge.cancel();
 }
 
-/** Close the MCP-over-ACP bridges owned by a session. */
+/** Close the ACP-transport MCP bridges owned by a session. */
 export async function closeMcpBridges(state: AgentState, sessionId: string): Promise<void> {
   const bridges = state.mcpSessionBridges.get(sessionId) ?? [];
   state.mcpSessionBridges.delete(sessionId);
-  for (const bridge of bridges) {
-    state.mcpBridges.delete(bridge.connectionId);
-    // Tell the client the tunnel is gone before dropping the socket.
-    await state.v2Client
-      ?.request('mcp/disconnect', { connectionId: bridge.connectionId })
-      .catch(() => undefined);
-    await bridge.dispose();
-  }
-}
-
-/** Route a client-initiated MCP message to the bridge that owns the connection. */
-export function deliverMcpMessage(
-  state: AgentState,
-  connectionId: string,
-  message: Record<string, unknown>,
-): void {
-  state.mcpBridges.get(connectionId)?.deliver(message);
+  await Promise.all(bridges.map((bridge) => bridge.dispose()));
 }
 
 /** Close the bootstrap session that keeps client MCP servers alive. */
@@ -1580,7 +1601,6 @@ export async function close(state: AgentState): Promise<void> {
   state.mcpBootstrap.clear();
   await Promise.all([...state.mcpSessionBridges.values()].flat().map((bridge) => bridge.dispose()));
   state.mcpSessionBridges.clear();
-  state.mcpBridges.clear();
   await state.harness?.close();
   state.harness = undefined;
 }

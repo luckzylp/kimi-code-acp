@@ -29,7 +29,7 @@ export type SteerResponse =
   | { readonly outcome: 'promptRequired'; readonly reason: 'noRunningTurn' };
 
 /** The `initialize` capability that tells a client steering is available. */
-export const STEERING_CAPABILITY = { steering: { supported: true } } as const;
+export const STEERING_CAPABILITY = { 'ai.moonshot/steering': { supported: true } } as const;
 
 /** Validate raw params; unknown content blocks are tolerated by the converter. */
 export function parseSteerRequest(params: unknown): SteerRequest {

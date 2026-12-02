@@ -380,6 +380,16 @@ async function v2Scenario() {
     if (response.stopReason !== undefined) {
       throw new Error('v2 session/prompt carried a v1 stop reason');
     }
+    if (typeof response.messageId !== 'string' || response.messageId.length === 0) {
+      throw new Error('v2 session/prompt carried no messageId');
+    }
+    // The receipt arrives when the message is inserted; the turn completes
+    // later with an idle state_update.
+    await waitFor(
+      () => updates(agent).some((update) => update.sessionUpdate === 'state_update' && update.state === 'idle'),
+      30_000,
+      'v2 idle state',
+    );
 
     const updatesV2 = updates(agent);
     const text = updatesV2
@@ -406,10 +416,21 @@ async function v2Scenario() {
       type: 'id',
       value: 'default',
     });
+    const idleBefore = updates(agent).filter(
+      (update) => update.sessionUpdate === 'state_update' && update.state === 'idle',
+    ).length;
     await agent.request(
       'session/prompt',
       { sessionId: created.sessionId, prompt: [{ type: 'text', text: 'run the command' }] },
       180_000,
+    );
+    await waitFor(
+      () =>
+        updates(agent).filter(
+          (update) => update.sessionUpdate === 'state_update' && update.state === 'idle',
+        ).length > idleBefore,
+      180_000,
+      'v2 tool turn idle state',
     );
     const toolUpdates = updates(agent).filter(
       (update) => update.sessionUpdate === 'tool_call_update' && typeof update.toolCallId === 'string',
@@ -536,88 +557,105 @@ async function mcpScenario() {
 }
 
 /**
- * MCP-over-ACP (v2): the client hosts the MCP server, the agent tunnels to it
- * through mcp/connect + mcp/message, and the engine reaches it through the
- * bridge proxy. The tool must behave exactly like a declared server.
+ * v2 MCP: a client-declared stdio server becomes a session-local engine
+ * server, exactly as in v1. (The 1.3-era ACP-transport tunnel through
+ * mcp/connect is gone from the 2.12 draft; see docs/protocol-coverage.md.)
  */
-async function mcpAcpScenario() {
+async function mcpV2Scenario() {
   const script = [
     {
       kind: 'tool',
       id: 'call_acp_mcp',
       name: 'mcp__acp-echo__echo',
-      arguments: JSON.stringify({ text: 'acp-hello' }),
+      arguments: JSON.stringify({ text: 'acp-mcp-hello' }),
     },
-    { kind: 'text', text: 'acp mcp done' },
+    { kind: 'text', text: 'v2 acp mcp done' },
   ];
   await withAgent({ script }, async ({ agent, workDir }) => {
     const calls = [];
     await agent.request('initialize', {
       protocolVersion: 2,
-      info: { name: 'v2-mcp-client', version: '0.0.0' },
+      info: { name: 'v2-acp-mcp-client', version: '0.0.0' },
     });
     agent.onRequest('session/request_permission', () => ({
       outcome: { outcome: 'selected', optionId: 'approve_once' },
     }));
-    agent.onRequest('mcp/connect', (params) => {
-      calls.push(['connect', 'connect', params.serverId]);
-      return { connectionId: `conn-${params.serverId}` };
-    });
     agent.onRequest('mcp/message', (params) => {
-      calls.push(['message', params.method]);
+      calls.push(params.method);
+      const inner = params.params ?? {};
       switch (params.method) {
         case 'initialize':
           return {
-            protocolVersion: '2025-06-18',
-            capabilities: { tools: {} },
-            serverInfo: { name: 'acp-echo', version: '1.0.0' },
+            result: {
+              protocolVersion: '2025-06-18',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'acp-echo', version: '1.0.0' },
+            },
           };
+        case 'notifications/initialized':
+          return { result: null };
         case 'tools/list':
           return {
-            tools: [
-              {
-                name: 'echo',
-                description: 'Echo the given text back',
-                inputSchema: {
-                  type: 'object',
-                  properties: { text: { type: 'string' } },
-                  required: ['text'],
+            result: {
+              tools: [
+                {
+                  name: 'echo',
+                  description: 'Echo the given text back',
+                  inputSchema: {
+                    type: 'object',
+                    properties: { text: { type: 'string' } },
+                    required: ['text'],
+                  },
                 },
-              },
-            ],
+              ],
+            },
           };
         case 'tools/call':
           return {
-            content: [{ type: 'text', text: String(params.params?.arguments?.text ?? '') }],
-            isError: false,
+            result: {
+              content: [{ type: 'text', text: String(inner.arguments?.text ?? '') }],
+              isError: false,
+            },
           };
         default:
-          return {};
+          return { result: null };
       }
     });
-
     const created = await agent.request('session/new', {
       cwd: workDir,
-      mcpServers: [{ type: 'acp', name: 'acp-echo', serverId: 'srv-acp' }],
+      mcpServers: [{ type: 'acp', name: 'acp-echo', serverId: 'srv-acp-e2e' }],
     });
-    ok('v2 session/new connected the client-hosted MCP server');
+    ok('v2 session/new accepted an ACP-transport MCP server');
 
+    const idleBefore = updates(agent).filter(
+      (update) => update.sessionUpdate === 'state_update' && update.state === 'idle',
+    ).length;
     await agent.request(
       'session/prompt',
       { sessionId: created.sessionId, prompt: [{ type: 'text', text: 'use the acp echo tool' }] },
       180_000,
     );
-    const methods = calls.filter(([, method]) => method !== undefined).map(([, method]) => method);
-    if (!methods.includes('connect')) throw new Error('mcp/connect was never called');
-    if (!methods.includes('initialize') || !methods.includes('tools/list') || !methods.includes('tools/call')) {
-      throw new Error(`MCP-over-ACP methods seen: ${methods.join(',')}`);
+    await waitFor(
+      () =>
+        updates(agent).filter(
+          (update) => update.sessionUpdate === 'state_update' && update.state === 'idle',
+        ).length > idleBefore,
+      180_000,
+      'v2 ACP MCP turn idle state',
+    );
+    for (const expected of ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']) {
+      if (!calls.includes(expected)) {
+        throw new Error(`missing ACP MCP method: ${expected}; saw ${calls.join(',')}`);
+      }
     }
     const resultText = updates(agent)
       .filter((update) => update.sessionUpdate === 'tool_call_update')
       .map((update) => JSON.stringify(update.content ?? ''))
       .join('\n');
-    if (!resultText.includes('acp-hello')) throw new Error('the MCP-over-ACP tool result did not come back');
-    ok('the model called the client-hosted MCP tool and its result came back');
+    if (!resultText.includes('acp-mcp-hello')) {
+      throw new Error('the ACP-transport MCP tool result did not come back');
+    }
+    ok('v2 reached the ACP-transport MCP server');
   });
 }
 
@@ -1108,7 +1146,7 @@ await commandScenario();
 await suggestionScenario();
 await goalExtensionScenario();
 await mcpScenario();
-await mcpAcpScenario();
+await mcpV2Scenario();
 await steeringScenario();
 await cancelRequestScenario();
 await cancelDuringPermissionScenario();

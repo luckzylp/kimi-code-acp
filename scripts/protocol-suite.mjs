@@ -479,7 +479,9 @@ test('an unknown slash command becomes a prompt', async () => {
 // --- v2 draft --------------------------------------------------------------
 
 test('v2 initialize / session / prompt / cancel', async () => {
-  await withAgent({ script: [{ kind: 'text', text: 'v2 answer' }, { kind: 'text', text: 'slow' }], delayMs: 20 }, async ({ agent, workDir }) => {
+  // Slow enough that the cancel lands while the second turn is still streaming:
+  // the receipt is immediate in v2, so a fast provider would finish first.
+  await withAgent({ script: [{ kind: 'text', text: 'v2 answer' }, { kind: 'text', text: 'slow' }], delayMs: 3_000 }, async ({ agent, workDir }) => {
     await boot(agent, { protocolVersion: 2 });
     const created = await agent.request('session/new', { cwd: workDir });
     if (typeof created.sessionId !== 'string') throw new Error('no v2 sessionId');
@@ -489,6 +491,11 @@ test('v2 initialize / session / prompt / cancel', async () => {
       60_000,
     );
     if (response.stopReason !== undefined) throw new Error('v2 prompt carried a v1 stopReason');
+    if (typeof response.messageId !== 'string') throw new Error('v2 prompt carried no messageId');
+    await waitFor(
+      () => updates(agent).some((u) => u.sessionUpdate === 'state_update' && u.state === 'idle'),
+      'v2 idle state',
+    );
     const states = updates(agent).filter((u) => u.sessionUpdate === 'state_update').map((u) => u.state);
     if (!states.includes('running') || !states.includes('idle')) throw new Error(`states ${states.join(',')}`);
 
@@ -500,6 +507,13 @@ test('v2 initialize / session / prompt / cancel', async () => {
     agent.notify('session/cancel', { sessionId: created.sessionId });
     const cancelled = await slow.promise;
     if (cancelled.stopReason !== undefined) throw new Error('v2 cancel returned a stopReason');
+    await waitFor(
+      () =>
+        updates(agent).some(
+          (u) => u.sessionUpdate === 'state_update' && u.state === 'idle' && u.stopReason === 'cancelled',
+        ),
+      'v2 cancelled idle state',
+    );
   });
 });
 
@@ -670,7 +684,50 @@ test('a declared MCP server reaches the model', async () => {
   );
 });
 
-test('a client-hosted MCP server reaches the model (v2)', async () => {
+test('a client-declared stdio MCP server reaches the model (v2)', async () => {
+  await withAgent(
+    {
+      script: [
+        { kind: 'tool', id: 'call_mcp_v2', name: 'mcp__echo__echo', arguments: JSON.stringify({ text: 'v2-suite' }) },
+        { kind: 'text', text: 'done' },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      await boot(agent, { protocolVersion: 2 });
+      const created = await agent.request('session/new', {
+        cwd: workDir,
+        mcpServers: [
+          {
+            type: 'stdio',
+            name: 'echo',
+            command: process.execPath,
+            args: [join(repoRoot, 'scripts', 'lib', 'mcp-echo-server.mjs')],
+            env: [],
+          },
+        ],
+      });
+      const response = await agent.request(
+        'session/prompt',
+        { sessionId: created.sessionId, prompt: [{ type: 'text', text: 'use the tool' }] },
+        120_000,
+      );
+      if (response.stopReason !== undefined) throw new Error('v2 prompt carried a stopReason');
+      await waitFor(
+        () => updates(agent).some((u) => u.sessionUpdate === 'state_update' && u.state === 'idle'),
+        'v2 MCP idle state',
+        120_000,
+      );
+      const output = updates(agent)
+        .filter((update) => update.sessionUpdate === 'tool_call_update')
+        .map((update) => JSON.stringify(update.content ?? ''))
+        .join('\n');
+      if (!output.includes('v2-suite')) throw new Error('the declared MCP result did not come back');
+    },
+  );
+});
+
+
+test('an ACP-transport MCP server reaches the model (v2)', async () => {
   await withAgent(
     {
       script: [
@@ -679,36 +736,48 @@ test('a client-hosted MCP server reaches the model (v2)', async () => {
       ],
     },
     async ({ agent, workDir }) => {
-      await boot(agent, { protocolVersion: 2 });
       const methods = [];
-      agent.onRequest('mcp/connect', (params) => {
-        methods.push('connect');
-        return { connectionId: `conn-${params.serverId}` };
-      });
+      await boot(agent, { protocolVersion: 2 });
       agent.onRequest('mcp/message', (params) => {
         methods.push(params.method);
-        if (params.method === 'initialize') {
-          return {
-            protocolVersion: '2025-06-18',
-            capabilities: { tools: {} },
-            serverInfo: { name: 'acp-echo', version: '1' },
-          };
-        }
-        if (params.method === 'tools/list') {
-          return {
-            tools: [
-              {
-                name: 'echo',
-                description: 'Echo',
-                inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+        const inner = params.params ?? {};
+        switch (params.method) {
+          case 'initialize':
+            return {
+              result: {
+                protocolVersion: '2025-06-18',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'acp-echo', version: '1' },
               },
-            ],
-          };
+            };
+          case 'notifications/initialized':
+            return { result: null };
+          case 'tools/list':
+            return {
+              result: {
+                tools: [
+                  {
+                    name: 'echo',
+                    description: 'Echo',
+                    inputSchema: {
+                      type: 'object',
+                      properties: { text: { type: 'string' } },
+                      required: ['text'],
+                    },
+                  },
+                ],
+              },
+            };
+          case 'tools/call':
+            return {
+              result: {
+                content: [{ type: 'text', text: String(inner.arguments?.text ?? '') }],
+                isError: false,
+              },
+            };
+          default:
+            return { result: null };
         }
-        if (params.method === 'tools/call') {
-          return { content: [{ type: 'text', text: String(params.params?.arguments?.text ?? '') }], isError: false };
-        }
-        return {};
       });
       const created = await agent.request('session/new', {
         cwd: workDir,
@@ -720,17 +789,25 @@ test('a client-hosted MCP server reaches the model (v2)', async () => {
         120_000,
       );
       if (response.stopReason !== undefined) throw new Error('v2 prompt carried a stopReason');
-      for (const expected of ['connect', 'initialize', 'tools/list', 'tools/call']) {
-        if (!methods.includes(expected)) throw new Error(`missing MCP-over-ACP method: ${expected}`);
+      await waitFor(
+        () => updates(agent).some((u) => u.sessionUpdate === 'state_update' && u.state === 'idle'),
+        'v2 ACP MCP idle state',
+        120_000,
+      );
+      for (const expected of ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']) {
+        if (!methods.includes(expected)) {
+          throw new Error(`missing ACP MCP method: ${expected}; saw ${methods.join(',')}`);
+        }
       }
       const output = updates(agent)
         .filter((update) => update.sessionUpdate === 'tool_call_update')
         .map((update) => JSON.stringify(update.content ?? ''))
-        .join('\\n');
-      if (!output.includes('acp-suite')) throw new Error('the hosted MCP result did not come back');
+        .join('\n');
+      if (!output.includes('acp-suite')) throw new Error('the ACP MCP result did not come back');
     },
   );
 });
+
 
 // --- goal and steering -----------------------------------------------------
 
@@ -1173,6 +1250,10 @@ test('v2 command failures are structured notices', async () => {
       'session/prompt',
       { sessionId: created.sessionId, prompt: [{ type: 'text', text: '/compact' }] },
       30_000,
+    );
+    await waitFor(
+      () => updates(agent).some((update) => update.sessionUpdate === 'notice'),
+      'v2 notice update',
     );
     const notice = updates(agent).find((update) => update.sessionUpdate === 'notice');
     if (notice === undefined) throw new Error('no v2 notice update was sent');

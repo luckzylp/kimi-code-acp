@@ -1,12 +1,13 @@
 /**
- * MCP-over-ACP bridge (experimental draft v2).
+ * MCP-over-ACP bridge (ACP v2 draft, `type: "acp"` servers).
  *
- * A v2 client can host an MCP server itself: the agent asks `mcp/connect`,
- * then tunnels MCP JSON-RPC through `mcp/message`. The engine only speaks
- * stdio/SSE/HTTP, so the adapter runs a small proxy: the engine spawns
+ * The client declares an MCP server on the session; the engine only speaks
+ * stdio, so the adapter runs a small proxy: the engine spawns
  * `kimi-acp mcp-bridge <socket>`, whose stdin/stdout are piped to this Unix
  * socket; here each line is turned into an ACP `mcp/message` request (or a
- * notification for server-initiated traffic) and the answer is written back.
+ * request for a client-to-server notification) and the outcome is written back.
+ * Server-initiated notifications arrive through the SDK caller and are
+ * forwarded to the engine as plain MCP notifications.
  */
 import { randomBytes } from 'node:crypto';
 import { rm } from 'node:fs/promises';
@@ -15,7 +16,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 export interface McpBridgeOptions {
-  readonly connectionId: string;
+  /** ACP serverId this bridge serves ("acp" transport). */
+  readonly key: string;
   /** Agent → client `mcp/message` request; resolves with the MCP result. */
   readonly request: (method: string, params: unknown) => Promise<unknown>;
   /** Agent → client `mcp/message` notification (server-initiated message). */
@@ -42,8 +44,8 @@ export class McpBridge {
     this.socketPath = join(tmpdir(), `kimi-acp-mcp-${randomBytes(6).toString('hex')}.sock`);
   }
 
-  get connectionId(): string {
-    return this.options.connectionId;
+  get key(): string {
+    return this.options.key;
   }
 
   /** Start listening; resolves with the socket path handed to the proxy. */
@@ -121,10 +123,15 @@ export class McpBridge {
         const result = await this.options.request(message.method as string, message.params ?? null);
         this.write({ jsonrpc: '2.0', id, result: result ?? null });
       } catch (error) {
+        const failure = error as { code?: unknown; data?: unknown } | null;
         this.write({
           jsonrpc: '2.0',
           id,
-          error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+          error: {
+            code: typeof failure?.code === 'number' ? failure.code : -32603,
+            message: error instanceof Error ? error.message : String(error),
+            ...(failure?.data === undefined ? {} : { data: failure.data }),
+          },
         });
       }
     })();

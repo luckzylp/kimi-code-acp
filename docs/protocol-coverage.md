@@ -2,9 +2,9 @@
 
 Audit of the adapter against the ACP schemas shipped with
 `@agentclientprotocol/sdk@2.12.0` (v1 uses its `unstable` surface,
-`schema/v1/schema.unstable.json`; v2 is pinned to the 1.3.0 draft through the
-`@agentclientprotocol/sdk-v1` npm alias), as of
-`@moonshot-ai/kimi-code-acp@0.14.0` on `@moonshot-ai/kimi-code@2.8.1`.
+`schema/v1/schema.unstable.json`; v2 uses `experimental/v2/unstable`, the
+`v2.0.0-beta` draft of the same release), as of
+`@moonshot-ai/kimi-code-acp@0.33.0` on `@moonshot-ai/kimi-code@2.8.1`.
 
 Legend: **implemented** — advertised and handled; **not used** — the client
 capability exists, but this agent intentionally does not use it; **not
@@ -53,43 +53,38 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 
 | v2 method / update | Status | Notes |
 | --- | --- | --- |
-| `initialize` | implemented | answers protocol 2 with `info`, session capabilities, `_meta.steering`, and terminal `authMethods` (`methodId`) only when the client advertises `capabilities.auth.terminal` |
+| `initialize` | implemented | answers protocol 2 with `info`, session capabilities, `_meta['ai.moonshot/steering']`, and terminal `authMethods` (`methodId`) only when the client advertises `capabilities.auth.terminal` |
 | `session/new`, `resume`, `fork`, `list`, `delete`, `close` | implemented | delegated to the v1 session operations |
 | `session/prompt`, `session/cancel` | implemented | same run model; `state_update` running → idle around the run |
 | `session/set_config_option` | implemented | model / thinking / mode |
 | `providers/list` | implemented | the engine's configured providers (read-only) |
 | `providers/set`, `providers/disable` | rejected | the engine exposes no safe provider mutation to an agent |
 | `auth/login`, `auth/logout` | implemented | device-code flow / logout |
-| `mcp/message` (+ `mcp/connect`, `mcp/disconnect`) | implemented | client-hosted MCP servers are tunnelled through the stdio bridge (`kimi-code-acp mcp-bridge`); declared stdio/HTTP/SSE servers work directly |
+| `mcp/message` | implemented | ACP-transport MCP servers (`type: "acp"`, `serverId`) are tunnelled through `McpOverAcpCaller`: the engine talks stdio to `kimi-code-acp mcp-bridge`, whose socket is bridged to `mcp/message` requests; server-initiated notifications reach the engine through the caller's request-scoped handler. Client-declared stdio/HTTP servers work directly |
 | `nes/*`, `document/*` | not advertised / ignored | editor features a chat agent does not use |
-| updates | translated | message chunks, `tool_call_update`, `terminal_update`, `terminal_output_chunk`, `plan_update`, commands/config/info/usage passthrough; unknown kinds dropped |
+| updates | translated | message chunks, `tool_call_update`, `terminal_update`, `terminal_output_chunk`, `plan_update`, commands (v2 `type: "command"` entries), config/info/usage passthrough, `state_update` from the run model; unknown kinds dropped |
 
-### v2 upgrade trigger and checklist
+### v2 draft surface (2.12)
 
-The v2 app is pinned to the **1.3.0 draft** through the `@agentclientprotocol/sdk-v1`
-alias while v1 runs the 2.12 unstable surface. The two drafts disagree in ways
-that make a blind bump a rewrite:
+The v2 app is the `experimental/v2/unstable` API of
+`@agentclientprotocol/sdk@2.12.0` (the v2.0.0-beta draft). The 1.3.0-era alias
+and its pre-beta shapes are gone. What that means:
 
-- 2.12's v2 renamed request/response types and dropped `mcp/connect`; the 1.3
-  app's `initialize` parser also drops `session.promptSuggestions` (why v2 has
-  no prompt suggestions here).
-- The adapter relies on the 1.3 shapes for `mcp/message` (both a notification
-  and a request), `document/*` notifications, and `PromptResponse` with no
-  fields.
+- `session/prompt` is an acceptance receipt with a `messageId`; turn completion
+  is a `state_update` carrying the stop reason. `idempotencyKey` is recorded per
+  session and a retry returns the original `messageId` without a second insert.
+- `session/resume` accepts `replayFrom: {type: 'start'}`; it replays through the
+  v1 loader, ends the replay with `replay_complete`, then sends
+  `session_info_update` and the current state before the response.
+- `configOptions` use `configId`; advertised commands are v2
+  `{type: "command", input: {type: "text"}}` entries.
+- ACP-transport MCP servers (`type: "acp"`) use `McpOverAcpCaller` over
+  `mcp/message`; the engine reaches them through the same stdio proxy v1 uses.
+  Client-declared stdio and HTTP servers work directly.
 
-Upgrade when a client requires the newer v2 shape (Zed enabling v2 transport
-for registry agents, or AIR moving to v2). Checklist:
-
-1. Bump `@agentclientprotocol/sdk-v1` to the matching alias and fix the
-   `v2.ts` handlers by compiler error (method renames, `mcp/message` request
-   removal, `session/prompt` response fields).
-2. Re-check `src/v2-updates.ts` against the new `SessionUpdate` union; the
-   translator drops unknown kinds silently by design, so add a contract test
-   per kind it should pass through (`v2-contract.test.ts`).
-3. Re-read `clientCapabilities` mapping: prompt suggestions may become
-   available again; subagent support is always-on in v2.
-4. Re-run `node scripts/protocol-suite.mjs 'v2'` plus the whole suite; the v2
-   cases pin negotiation, config, steering, goal, lifecycle and errors.
+Known gaps: idempotency keys are not persisted across agent restarts; forking
+at a cursor still forks the whole session; prompt suggestions are not
+advertised in v2.
 
 ## Client methods the agent calls
 
@@ -99,7 +94,7 @@ for registry agents, or AIR moving to v2). Checklist:
 | `elicitation/create` | implemented | form mode when advertised; a choice-style permission request otherwise |
 | `fs/read_text_file`, `fs/write_text_file` | not used | the engine reads and writes in-process (ADR Decision 3) |
 | `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | not used | command execution belongs to the engine; the client gets a display terminal through `_meta` (`terminal_info`, `terminal_output` or `terminal_output_delta`, `terminal_exit`) |
-| `mcp/connect`, `mcp/message`, `mcp/disconnect` | implemented | client-declared servers (`session/new.mcpServers`, stdio/HTTP/SSE) run as session-local engine servers; a client-hosted connection (`mcp/connect`) is bridged by `kimi-code-acp mcp-bridge`, a stdio proxy the engine spawns whose socket is tunnelled over `mcp/message` |
+| `mcp/message` | implemented | ACP-transport MCP servers (`type: "acp"`) send request-scoped messages through `McpOverAcpCaller`; server-initiated notifications reach the request's bridge. Client-declared stdio/HTTP servers run directly as session-local engine servers |
 
 ## Session updates
 

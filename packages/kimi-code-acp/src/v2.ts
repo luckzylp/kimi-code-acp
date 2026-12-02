@@ -4,31 +4,35 @@
  * v2 keeps the same JSON-RPC envelope but renames several methods
  * (`auth/login`, `auth/logout`) and changes the update vocabulary
  * (`tool_call_update` only, `plan_update`, native terminal updates, explicit
- * `state_update` foreground states, and a `session/prompt` response without a
- * stop reason). This module serves v2 by delegating to the same engine session
- * machinery as v1; `v2-updates.ts` translates the updates.
+ * `state_update` foreground states, and a `session/prompt` acceptance receipt
+ * instead of a stop reason). This module serves v2 by delegating to the same
+ * engine session machinery as v1; `v2-updates.ts` translates the updates.
  *
- * Advertised but not yet served: `mcp/*` (MCP-over-ACP), `nes/*` and
- * `document/*` (editor features a chat agent does not use). `providers/*` are
- * served read-only and mapped from the engine's configured providers.
+ * The v2 app is the draft API from the same @agentclientprotocol/sdk 2.12.x
+ * package as v1 (entrypoint `experimental/v2/unstable`).
  */
-import * as v2 from '@agentclientprotocol/sdk-v1/experimental/v2';
+import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+
+import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 
 import {
   authenticate,
   cancel,
   closeSession,
-  deliverMcpMessage,
   deleteSession,
   forkSession,
   goalRequest,
   harnessOf,
+  loadSession,
   rewindRequest,
   listSessions,
   logout,
   newSession,
   prompt,
   resumeSession,
+  sessionInfo,
+  sessionSurface,
   setConfigOption,
   steerRequest,
   type AgentState,
@@ -38,21 +42,27 @@ import { GOAL_METHOD, parseGoalRequest } from './goal-extension';
 import { parseRewindRequest, REWIND_METHOD } from './rewind';
 import { readV2Capabilities, type ClientCapabilities } from './capabilities';
 import { log } from './log';
-import { listProviders } from './providers';
 import { McpBridge } from './mcp-bridge';
+import { listProviders } from './providers';
 import { parseSteerRequest, STEER_METHOD } from './steering';
 import { stateUpdate, toV2ConfigOptions } from './v2-updates';
 import { AGENT_NAME, VERSION } from './version';
 
 const V2_PROTOCOL_VERSION = 2;
 
+/** Per-connection state for ACP-transport (type: "acp") MCP servers. */
+interface AcpMcpRuntime {
+  readonly caller: v2.McpOverAcpCaller;
+  context: v2.AgentContext | undefined;
+}
 
 /**
- * v1 handlers throw the 2.12 SDK's RequestError; the pinned v2 app knows only
- * its own class. Rebuild the JSON-RPC error so the client sees the real code
- * and message instead of an internal error.
+ * v1 handlers throw the 2.12 SDK's RequestError; both apps share the class, but
+ * a handler may still surface a plain Error. Rebuild the JSON-RPC error so the
+ * client sees the real code and message instead of an internal error.
  */
 function mapV2Error(error: unknown): never {
+  if (error instanceof v2.RequestError) throw error;
   const candidate = error as { code?: unknown; message?: unknown; data?: unknown };
   if (typeof candidate?.code === 'number' && typeof candidate.message === 'string') {
     throw new v2.RequestError(candidate.code, candidate.message, candidate.data);
@@ -67,9 +77,16 @@ function guarded<R>(run: () => R | Promise<R>): Promise<R> {
 }
 
 export function createV2App(state: AgentState): { app: v2.AgentApp } {
+  const mcp: AcpMcpRuntime = {
+    caller: new v2.McpOverAcpCaller({
+      clientInfo: { name: AGENT_NAME, version: VERSION },
+    }),
+    context: undefined,
+  };
   const app = v2
     .agent({ name: AGENT_NAME })
     .onConnect((connection) => {
+      mcp.context = connection.client;
       state.v2Client = {
         notify: (method, params) => connection.client.notify(method as never, params as never),
         request: <Response>(method: string, params: unknown) =>
@@ -77,9 +94,11 @@ export function createV2App(state: AgentState): { app: v2.AgentApp } {
       };
     })
     .onRequest('initialize', (context) => initialize(state, context.params))
-    .onRequest('session/new', (context) => guarded(() => newSessionV2(state, context.params)))
-    .onRequest('session/resume', (context) => guarded(() => resumeSessionV2(state, context.params)))
-    .onRequest('session/fork', (context) => guarded(() => forkSessionV2(state, context.params)))
+    .onRequest('session/new', (context) => guarded(() => newSessionV2(state, context.params, mcp)))
+    .onRequest('session/resume', (context) =>
+      guarded(() => resumeSessionV2(state, context.params, mcp)),
+    )
+    .onRequest('session/fork', (context) => guarded(() => forkSessionV2(state, context.params, mcp)))
     .onRequest('session/list', (context) => guarded(() => listSessionsV2(state, context.params)))
     .onRequest('session/delete', (context) => guarded(() => deleteSessionV2(state, context.params)))
     .onRequest('session/close', (context) => guarded(() => closeSessionV2(state, context.params)))
@@ -107,25 +126,12 @@ export function createV2App(state: AgentState): { app: v2.AgentApp } {
     .onRequest(REWIND_METHOD, parseRewindRequest, (context) =>
       guarded(async () => (await rewindRequest(state, context.params)) as never),
     )
-    .onNotification('mcp/message', (context) => {
-      // Server-initiated MCP traffic: hand it to the bridge that owns the
-      // connection so the proxy can write it to the engine's MCP client.
-      const params = context.params as { connectionId?: string };
-      if (typeof params.connectionId === 'string') {
-        deliverMcpMessage(state, params.connectionId, params as Record<string, unknown>);
-      }
-    })
-    .onRequest('mcp/message', () => {
-      throw v2.RequestError.invalidParams(undefined, 'MCP-over-ACP is not supported yet');
-    })
+    // Server-initiated MCP traffic for a request in flight. The caller routes
+    // it to that request's bridge, which writes it to the engine's MCP client.
+    .onNotification('mcp/message', (context) => mcp.caller.handleNotification(context))
     .onNotification('session/cancel', (context) => {
       cancel(state, context.params as never);
-    })
-    .onNotification('document/didOpen', () => undefined)
-    .onNotification('document/didChange', () => undefined)
-    .onNotification('document/didClose', () => undefined)
-    .onNotification('document/didSave', () => undefined)
-    .onNotification('document/didFocus', () => undefined);
+    });
   return { app };
 }
 
@@ -147,6 +153,7 @@ export function initializeResponse(capabilities?: ClientCapabilities): v2.Initia
     capabilities: {
       session: {
         prompt: { image: {}, embeddedContext: {} },
+        mcp: { stdio: {}, http: {}, acp: {} },
         delete: {},
         fork: {},
         additionalDirectories: {},
@@ -167,97 +174,306 @@ export function initializeResponse(capabilities?: ClientCapabilities): v2.Initia
               name: 'Login with Kimi account',
               description: 'Open the device-code login flow in a terminal.',
               args: ['login'],
-              env: {},
+              env: [],
             } as unknown as v2.AuthMethod,
           ]
         : [],
-    _meta: { steering: { supported: true } },
+    // Agent-authored _meta keys must be reverse-DNS prefixed.
+    _meta: { 'ai.moonshot/steering': { supported: true } },
   };
 }
 
+/** Translate a v2 MCP server list to the v1 shape the session machinery reads. */
+function mcpServersForV1(servers: readonly v2.McpServer[] | null | undefined): never[] | undefined {
+  if (servers === null || servers === undefined) return undefined;
+  return servers.map((server) => {
+    const record = server as unknown as Record<string, unknown>;
+    if (record['type'] === 'stdio') {
+      return {
+        name: record['name'],
+        command: record['command'],
+        args: Array.isArray(record['args']) ? record['args'] : [],
+        env: Array.isArray(record['env']) ? record['env'] : [],
+      };
+    }
+    if (record['type'] === 'http') return record;
+    // ACP-transport MCP servers need the 2.12 mcp/message tunnel, which this
+    // adapter does not serve yet; an unadvertised transport is -32602.
+    throw v2.RequestError.invalidParams(
+      undefined,
+      `unsupported MCP server transport: ${String(record['type'])}`,
+    );
+  }) as never[];
+}
+
+function assertAbsolute(value: string): void {
+  if (!isAbsolute(value)) {
+    throw v2.RequestError.invalidParams(undefined, `path must be absolute: ${value}`);
+  }
+}
+
+function assertUniqueMcpNames(servers: readonly v2.McpServer[] | null | undefined): void {
+  if (servers === null || servers === undefined) return;
+  const seen = new Set<string>();
+  for (const server of servers) {
+    const name = (server as { readonly name?: unknown }).name;
+    if (typeof name !== 'string') continue;
+    if (seen.has(name)) {
+      throw v2.RequestError.invalidParams(undefined, `duplicate MCP server name: ${name}`);
+    }
+    seen.add(name);
+  }
+}
+
+interface PreparedAcpMcp {
+  readonly synthetic: Array<Record<string, unknown>>;
+  readonly bridges: McpBridge[];
+  attach(sessionId: string): void;
+  dispose(): Promise<void>;
+}
+
+/**
+ * Turn a session's `type: "acp"` MCP servers into stdio proxies for the
+ * engine: each bridge listens on a socket, the engine spawns
+ * `kimi-acp mcp-bridge <socket>` as a normal stdio server, and this side
+ * tunnels the inner MCP messages through ACP `mcp/message`.
+ */
+async function prepareAcpMcpServers(
+  runtime: AcpMcpRuntime,
+  servers: readonly v2.McpServer[] | null | undefined,
+  sessionId?: string,
+): Promise<PreparedAcpMcp> {
+  const bridges: McpBridge[] = [];
+  const synthetic: Array<Record<string, unknown>> = [];
+  let activeSessionId = sessionId;
+  const dispose = async (): Promise<void> => {
+    await Promise.all(bridges.map((bridge) => bridge.dispose()));
+  };
+  try {
+    for (const server of servers ?? []) {
+      const record = server as unknown as Record<string, unknown>;
+      if (record['type'] !== 'acp') continue;
+      const serverId = String(record['serverId']);
+      let bridge: McpBridge;
+      bridge = new McpBridge({
+        key: serverId,
+        request: async (method, params) => {
+          if (runtime.context === undefined) {
+            throw new Error('ACP connection is not bound');
+          }
+          const options = {
+            ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
+            onNotification: (note: { method: string; params?: unknown }) => {
+              bridge.deliver({
+                method: note.method,
+                ...(note.params === undefined || note.params === null
+                  ? {}
+                  : { params: note.params }),
+              });
+            },
+          };
+          const outcome = await runtime.caller.request(
+            runtime.context,
+            serverId,
+            method,
+            (params ?? null) as Record<string, unknown> | null,
+            options,
+          );
+          if ('error' in outcome) {
+            const failure = new Error(outcome.error.message) as Error & {
+              code: number;
+              data?: unknown;
+            };
+            failure.code = outcome.error.code;
+            failure.data = outcome.error.data;
+            throw failure;
+          }
+          return outcome.result;
+        },
+        notify: (method, params) => {
+          if (runtime.context === undefined) return;
+          void runtime
+            .caller.request(
+              runtime.context,
+              serverId,
+              method,
+              (params ?? null) as Record<string, unknown> | null,
+              {
+                ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
+              },
+            )
+            .catch((error: unknown) => {
+              log.warn('acp: MCP client notification failed', {
+                serverId,
+                method,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+        },
+      });
+      synthetic.push({
+        name: record['name'],
+        command: process.execPath,
+        args: [process.argv[1] ?? '', 'mcp-bridge', await bridge.listen()],
+        env: [],
+      });
+      bridges.push(bridge);
+    }
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+  return {
+    synthetic,
+    bridges,
+    attach: (id: string) => {
+      activeSessionId = id;
+    },
+    dispose,
+  };
+}
+
+function rememberSessionBridges(
+  state: AgentState,
+  sessionId: string,
+  bridges: readonly McpBridge[],
+): void {
+  if (bridges.length === 0) return;
+  const existing = state.mcpSessionBridges.get(sessionId) ?? [];
+  state.mcpSessionBridges.set(sessionId, [...existing, ...bridges]);
+}
 async function newSessionV2(
   state: AgentState,
   params: v2.NewSessionRequest,
+  mcp: AcpMcpRuntime,
 ): Promise<v2.NewSessionResponse> {
-  const requested = ((params as { mcpServers?: readonly unknown[] }).mcpServers ?? []) as readonly Record<
-    string,
-    unknown
-  >[];
-  const transportServers = requested.filter((server) => typeof server['serverId'] !== 'string');
-  const acpServers = requested.filter((server) => typeof server['serverId'] === 'string');
-  const bridges: McpBridge[] = [];
-  const synthetic: Record<string, unknown>[] = [];
-  if (acpServers.length > 0) {
-    const client = state.v2Client;
-    if (client === undefined) {
-      throw v2.RequestError.invalidParams(undefined, 'no v2 client connection for mcp/connect');
-    }
-    try {
-      for (const server of acpServers) {
-        const name = typeof server['name'] === 'string' ? server['name'] : 'acp';
-        const { connectionId } = await client.request<{ connectionId: string }>('mcp/connect', {
-          serverId: server['serverId'],
-        });
-        log.info('acp: mcp/connect established', { serverId: server['serverId'], connectionId });
-        const bridge = new McpBridge({
-          connectionId,
-          request: (method, paramsValue) => client.request('mcp/message', { connectionId, method, params: paramsValue }),
-          notify: (method, paramsValue) => {
-            void client.notify('mcp/message', { connectionId, method, params: paramsValue });
-          },
-        });
-        const socketPath = await bridge.listen();
-        bridges.push(bridge);
-        state.mcpBridges.set(connectionId, bridge);
-        // The engine spawns this proxy as a stdio MCP server; its stdio is
-        // piped to the bridge socket.
-        synthetic.push({
-          name,
-          command: process.execPath,
-          args: [process.argv[1] ?? '', 'mcp-bridge', socketPath],
-          env: [],
-        });
-      }
-    } catch (error) {
-      for (const bridge of bridges) {
-        state.mcpBridges.delete(bridge.connectionId);
-        await bridge.dispose();
-      }
-      throw error;
-    }
+  assertAbsolute(params.cwd);
+  for (const dir of params.additionalDirectories ?? []) assertAbsolute(dir);
+  assertUniqueMcpNames(params.mcpServers);
+  const decls = params.mcpServers ?? [];
+  const prepared = await prepareAcpMcpServers(mcp, decls);
+  try {
+    const transport = decls.filter((server) => {
+      return (server as unknown as Record<string, unknown>)['type'] !== 'acp';
+    });
+    const response = await newSession(state, {
+      cwd: params.cwd,
+      ...(params.additionalDirectories === undefined
+        ? {}
+        : { additionalDirectories: params.additionalDirectories }),
+      ...(decls.length === 0
+        ? {}
+        : { mcpServers: [...(mcpServersForV1(transport) ?? []), ...prepared.synthetic] }),
+    } as never);
+    prepared.attach(response.sessionId);
+    rememberSessionBridges(state, response.sessionId, prepared.bridges);
+    return {
+      sessionId: response.sessionId as never,
+      ...(response.configOptions === undefined
+        ? {}
+        : {
+            configOptions: toV2ConfigOptions(
+              response.configOptions as unknown as Record<string, unknown>[],
+            ) as never,
+          }),
+    };
+  } catch (error) {
+    await prepared.dispose();
+    throw error;
   }
-  const response = await newSession(state, {
-    ...(params as unknown as Record<string, unknown>),
-    mcpServers: [...transportServers, ...synthetic],
-  } as never);
-  if (bridges.length > 0) {
-    const existing = state.mcpSessionBridges.get(response.sessionId) ?? [];
-    state.mcpSessionBridges.set(response.sessionId, [...existing, ...bridges]);
-  }
-  return {
-    sessionId: response.sessionId as never,
-    ...(response.configOptions === undefined
-      ? {}
-      : {
-          configOptions: toV2ConfigOptions(
-            response.configOptions as unknown as Record<string, unknown>[],
-          ) as never,
-        }),
-  };
 }
 
 async function resumeSessionV2(
   state: AgentState,
   params: v2.ResumeSessionRequest,
+  mcp: AcpMcpRuntime,
 ): Promise<v2.ResumeSessionResponse> {
-  return (await resumeSession(state, params as never)) as never;
+  assertAbsolute(params.cwd);
+  for (const dir of params.additionalDirectories ?? []) assertAbsolute(dir);
+  assertUniqueMcpNames(params.mcpServers);
+  const replayFrom = params.replayFrom ?? undefined;
+  if (replayFrom !== undefined && replayFrom.type !== 'start') {
+    throw v2.RequestError.invalidParams(undefined, 'unsupported replayFrom cursor');
+  }
+  const decls = params.mcpServers ?? [];
+  const prepared = await prepareAcpMcpServers(mcp, decls, params.sessionId);
+  try {
+    const transport = decls.filter((server) => {
+      return (server as unknown as Record<string, unknown>)['type'] !== 'acp';
+    });
+    const common = {
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      ...(params.additionalDirectories === undefined
+        ? {}
+        : { additionalDirectories: params.additionalDirectories }),
+      ...(decls.length === 0
+        ? {}
+        : { mcpServers: [...(mcpServersForV1(transport) ?? []), ...prepared.synthetic] }),
+    };
+    let configOptions: readonly Record<string, unknown>[] = [];
+    if (replayFrom !== undefined) {
+      const loaded = await loadSession(state, common as never);
+      configOptions = (loaded.configOptions ?? []) as unknown as Record<string, unknown>[];
+      // The replay ends with exactly one `replay_complete` before the current
+      // state snapshot and the response.
+      await notifyUpdate(state, params.sessionId, { sessionUpdate: 'replay_complete' });
+    } else {
+      const resumed = await resumeSession(state, common as never);
+      configOptions = (resumed.configOptions ?? []) as unknown as Record<string, unknown>[];
+    }
+    rememberSessionBridges(state, params.sessionId, prepared.bridges);
+    const info = sessionInfo(state, params.sessionId);
+    await notifyUpdate(state, params.sessionId, {
+      sessionUpdate: 'session_info_update',
+      ...(info ?? {}),
+    });
+    await sendState(state, params.sessionId, 'idle');
+    return {
+      ...(configOptions.length === 0
+        ? {}
+        : { configOptions: toV2ConfigOptions(configOptions) as never }),
+    };
+  } catch (error) {
+    await prepared.dispose();
+    throw error;
+  }
 }
 
 async function forkSessionV2(
   state: AgentState,
   params: v2.ForkSessionRequest,
+  mcp: AcpMcpRuntime,
 ): Promise<v2.ForkSessionResponse> {
-  return (await forkSession(state, params as never)) as never;
+  const decls = params.mcpServers ?? [];
+  const prepared = await prepareAcpMcpServers(mcp, decls);
+  try {
+    const transport = decls.filter((server) => {
+      return (server as unknown as Record<string, unknown>)['type'] !== 'acp';
+    });
+    const response = await forkSession(state, {
+      ...(params as unknown as Record<string, unknown>),
+      ...(decls.length === 0
+        ? {}
+        : { mcpServers: [...(mcpServersForV1(transport) ?? []), ...prepared.synthetic] }),
+    } as never);
+    prepared.attach(response.sessionId);
+    rememberSessionBridges(state, response.sessionId, prepared.bridges);
+    const surface = await sessionSurface(state, response.sessionId);
+    return {
+      sessionId: response.sessionId as never,
+      ...(surface === undefined
+        ? {}
+        : {
+            configOptions: toV2ConfigOptions(
+              surface.configOptions as unknown as Record<string, unknown>[],
+            ) as never,
+          }),
+    };
+  } catch (error) {
+    await prepared.dispose();
+    throw error;
+  }
 }
 
 async function listSessionsV2(
@@ -301,17 +517,86 @@ async function setConfigOptionV2(
   } as never;
 }
 
+/**
+ * `session/prompt` in v2 is an acceptance receipt: the response carries the
+ * inserted user message id and the turn completes later via `state_update`.
+ * The v1 run model still owns the turn, so the bridge's updates are translated
+ * as before and the idle state is sent when @moonshot-ai/kimi-code settles it.
+ */
 async function promptV2(
   state: AgentState,
   params: v2.PromptRequest,
   signal: AbortSignal,
-): Promise<v2.PromptResponse | void> {
+): Promise<v2.PromptResponse> {
+  const entry = state.sessions.get(params.sessionId);
+  if (entry === undefined) throw v2.RequestError.sessionNotFound(params.sessionId);
+  if (params.prompt.length === 0) {
+    throw v2.RequestError.invalidParams(undefined, 'the prompt has no content');
+  }
+  validatePromptContent(params.prompt);
+
+  const key = params.idempotencyKey ?? undefined;
+  if (key !== undefined && (key.length === 0 || key.length > 255)) {
+    throw v2.RequestError.invalidParams(undefined, 'idempotencyKey must be 1 to 255 characters');
+  }
+  let keys = state.v2PromptKeys.get(params.sessionId);
+  if (keys === undefined) {
+    keys = new Map();
+    state.v2PromptKeys.set(params.sessionId, keys);
+  }
+  if (key !== undefined) {
+    const recorded = keys.get(key);
+    if (recorded !== undefined) return { messageId: recorded } as never;
+  }
+
+  const messageId = randomUUID();
+  if (key !== undefined) keys.set(key, messageId);
+  // The user message is inserted before the receipt is sent; the client may
+  // render the update before or after the response.
+  await notifyUpdate(state, params.sessionId, {
+    sessionUpdate: 'user_message',
+    messageId,
+    content: params.prompt,
+  });
   await sendState(state, params.sessionId, 'running');
+
+  const run = prompt(state, params as never, signal);
+  void run
+    .then(async (stop) => {
+      await sendState(state, params.sessionId, 'idle', stop.stopReason);
+    })
+    .catch(async (error: unknown) => {
+      log.warn('acp: v2 prompt failed', {
+        sessionId: params.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await sendState(state, params.sessionId, 'idle', 'refusal');
+    });
+  return { messageId } as never;
+}
+
+/** Content v2 may insert: text/resource_link always, image/resource per initialize. */
+function validatePromptContent(blocks: readonly v2.ContentBlock[]): void {
+  for (const block of blocks) {
+    const type = (block as { type?: unknown }).type;
+    if (type === 'text' || type === 'resource_link' || type === 'resource' || type === 'image') {
+      continue;
+    }
+    throw v2.RequestError.invalidParams(
+      undefined,
+      `unsupported content block type: ${String(type)}`,
+    );
+  }
+}
+
+async function notifyUpdate(state: AgentState, sessionId: string, update: Record<string, unknown>): Promise<void> {
   try {
-    await prompt(state, params as never, signal);
-    return {};
-  } finally {
-    await sendState(state, params.sessionId, 'idle');
+    await state.v2Client?.notify('session/update', { sessionId, update } as never);
+  } catch (error) {
+    log.warn('acp: failed to send v2 update', {
+      sessionId,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 
@@ -319,16 +604,7 @@ async function sendState(
   state: AgentState,
   sessionId: string,
   value: 'running' | 'idle' | 'requires_action',
+  stopReason?: string,
 ): Promise<void> {
-  try {
-    await state.v2Client?.notify('session/update', {
-      sessionId,
-      update: stateUpdate(value),
-    });
-  } catch (error) {
-    log.warn('acp: failed to send v2 state update', {
-      sessionId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
+  await notifyUpdate(state, sessionId, stateUpdate(value, stopReason));
 }

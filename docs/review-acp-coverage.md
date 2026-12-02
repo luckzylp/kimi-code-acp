@@ -3,7 +3,7 @@
 评审对象：`/data/project/git/kimi-code-acp` @ `0543bed`（适配器 0.22.1，上游钉在 `@moonshot-ai/kimi-code@2.8.1`）。
 评审基准：
 
-- **协议**：`@agentclientprotocol/sdk@2.12.0` 的 v1 unstable schema、`@agentclientprotocol/sdk@1.3.0`（别名 `sdk-v1`）的 v2 draft schema。
+- **协议**：`@agentclientprotocol/sdk@2.12.0` 的 v1 unstable schema 与 `experimental/v2/unstable` v2 draft schema。
 - **同类实现**：claude-code-acp（本地参考检出 `/tmp/acp-ref/claude-code-acp`，约 58k 行 TS）。
 - **上游自带 ACP**：`vendor/upstream/packages/acp-server`（本适配器要替代的内置 `acp` 模式）。
 - **TUI**：`apps/kimi-code/src/tui/commands/registry.ts` 的 44 个内置斜杠命令。
@@ -138,14 +138,14 @@ v2 不是独立实现：`agentProtocolRouter().withV1(app).withV2(v2App)` 在同
 | `session/set_mode` / `session/set_title` / `session/load` | ➖ | v2 schema 的 agent 方法列表里没有这三个方法（见 §1），模式经 `set_config_option` 承担 |
 | `auth/login` / `auth/logout` | ✅ | |
 | `providers/list` ✅，`set|disable` 拒绝 | ✅ | |
-| `mcp/connect`（客户端→agent 请求）| ✅ | 客户端托管 MCP：`McpBridge` 合成 stdio 代理，`mcp/message` 双向 |
+| `mcp/message`（ACP transport）| ✅ | `type:"acp"` 的 MCP server 经 `McpOverAcpCaller` + `McpBridge` 合成 stdio 代理；server 通知走 request-scoped handler |
 | `mcp/message`（agent→client 请求） | ❌ 明确拒绝 | v2 把它列为 agent 方法；当前仅处理 notification 形式 |
 | `document/*`（5 个通知） | 🟡 no-op | 接收但忽略；对 Zed 线程无影响 |
 | `nes/*`（5 个方法） | ❌ | 下一步编辑建议；与 Zed ACP 线程无关 |
 | 更新翻译 | ✅ | tool_call → tool_call_update（+ terminal_update）；terminal_output → **base64** chunk（修复过）；notice/compaction/suggestions 直通 |
 | `tool_call_content_chunk` / `agent_message`（整段） | ❌ | v2 允许整段消息，本实现只发 chunk；客户端兼容 |
 
-**合理性判断**：把 v2 建成 v1 的投影是正确的工程选择（避免两套逻辑漂移），代价是 v2 独有的能力（nes、整段消息、mcp/message 请求）天然缺失。v2 pinned 在 1.3 draft 是因为 2.12 的 v2 重命名了方法并移除 `mcp/connect`——这意味着**当 Zed 升级到依赖 2.12 v2 形状时，v2 路径会断**，这是技术债，需要在 ADR 标注升级触发条件。
+**合理性判断**：把 v2 建成 v1 的投影是正确的工程选择（避免两套逻辑漂移），代价是 v2 独有的能力（nes、整段消息）天然缺失。v2 已迁到 `@agentclientprotocol/sdk@2.12` 的 `experimental/v2/unstable`：`session/prompt` 改为带 `messageId` 的受理回执，`state_update` 负责 turn 结束，`idempotencyKey` 与会话级 `replayFrom` 已接入。2.12 移除了 `mcp/connect`，ACP-transport MCP（`type: "acp"`）尚未实现，v2 目前以 `-32602` 拒绝这类 server。
 
 ---
 
@@ -184,7 +184,7 @@ v2 不是独立实现：`agentProtocolRouter().withV1(app).withV2(v2App)` 在同
 | P2 | R5 | 清空 TodoList 时 plan 未清空 | Zed 可能残留旧 plan | **已决定不改**：空 plan 更新与 `plan_removed` 都不发，保持只发非空 plan |
 | P2 | R6 | `fsRead/fsWrite` 读取但未用；声明了 `terminal` 能力的客户端（非 Zed）不会收到 terminal/* | 本地 agent 场景无害 | 文档注明"仅本地工作区" |
 | P2 | R7 | `providers/list` 的 `supported` 只含当前 type、`required` 恒 false | schema 语义是"agent 支持的协议列表" | 改为引擎支持的 7 种 type |
-| P2 | R8 | v2 pinned 1.3 draft，Zed 若升级到 2.12 v2 形状会断 | 2.12 v2 重命名方法、移除 `mcp/connect` | ADR 标注触发条件与迁移路径 |
+| ✅ | R8 | v2 已迁到 2.12 `experimental/v2/unstable`（`messageId`、`state_update`、`idempotencyKey`、`replayFrom`） | 2.12 移除 `mcp/connect`；ACP-transport MCP 未实现，已用 `-32602` 拒绝 | 保持 v2 TCK 复跑 |
 | P2 | R9 | `generateSessionTitle` 每轮最多 3 次尝试，但适配器侧 HTTP 失败后直接 fallback 并标记 `titled`，不会再试 | `maybeGenerateTitle` | 可接受（避免每轮打模型） |
 | ✅ | — | tool_call id 跨开始/完成一致；v2 terminal base64；v2 错误映射；approve_session 按规则；rewind 持久化 | 均有用例 | — |
 

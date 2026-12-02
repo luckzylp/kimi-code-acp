@@ -183,16 +183,17 @@ verified end to end.** Present today:
   registered as session-local engine servers and become callable tools; because
   the engine snapshots the tool list at session start, they are seeded through a
   bootstrap session that stays alive with the ACP session
-- **MCP-over-ACP**: a v2 client that hosts an MCP server itself
-  (`mcp/connect`) is reached through `kimi-code-acp mcp-bridge`, a stdio proxy the
-  engine spawns; MCP JSON-RPC is tunnelled over `mcp/message` in both
-  directions and the tunnel disconnects with its session
+- **MCP-over-ACP**: a v2 client that declares an ACP-transport MCP server
+  (`type: "acp"`, `serverId`/`requestId`) is reached through
+  `kimi-code-acp mcp-bridge`, a stdio proxy the engine spawns; the proxy's
+  messages travel over `mcp/message` through `McpOverAcpCaller`, and the tunnel
+  disconnects with its session
 - **ACP v1 and v2**: one connection routes on the client's `initialize` —
   v1 gets today's surface, v2 (experimental draft) gets `auth/login`,
   `providers/list`, the v2 update vocabulary (`tool_call_update`,
   `plan_update`, native `terminal_update` / `terminal_output_chunk`, explicit
-  `state_update` running/idle) and a `session/prompt` response without a stop
-  reason; both share the same engine session machinery
+  `state_update` running/idle) and a `session/prompt` acceptance receipt with a
+  `messageId`; both share the same engine session machinery
 - **prompt suggestions**: after each turn the engine predicts the user's next
   prompt and it is published as `prompt_suggestions_update` — gated on the
   client advertising `session.promptSuggestions` and on the engine's
@@ -342,12 +343,11 @@ transitive tree, which is why the cache layout used to hold ~34 entries.)
 Point Zed at the installed bin (or at `packages/kimi-code-acp/dist/main.mjs`) as a
 custom agent command: `node <absolute path>`.
 
-Two SDK surfaces sit behind that one command. v1 speaks
-`@agentclientprotocol/sdk@2.12.0`'s **unstable** entry — a superset of stable
-that carries prompt suggestions, providers and session fork. The v2 draft moves
-faster than clients can follow, so the v2 app stays pinned to the 1.3.0 draft
-through an npm alias (`@agentclientprotocol/sdk-v1`) that its verified
-end-to-end suite targets; the 2.12 router still negotiates both versions.
+Both protocol versions sit behind that one command on the same
+`@agentclientprotocol/sdk@2.12.0`: v1 uses the **unstable** entry — a superset of
+stable that carries prompt suggestions, providers and session fork — and v2
+uses `experimental/v2/unstable`, the draft surface of the same release. The
+2.12 router negotiates both versions on one connection.
 
 A warm pnpm store cuts a cold install from tens of minutes to seconds:
 

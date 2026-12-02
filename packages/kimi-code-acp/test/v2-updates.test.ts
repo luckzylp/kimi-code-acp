@@ -87,8 +87,32 @@ describe('toV2Updates', () => {
     });
   });
 
-  it('keeps command, info and usage updates', () => {
-    for (const kind of ['available_commands_update', 'session_info_update', 'usage_update']) {
+  it('translates advertised commands to v2 command entries', () => {
+    const [kept] = toV2Updates(
+      note({
+        sessionUpdate: 'available_commands_update',
+        availableCommands: [
+          { name: 'status', description: 'Status' },
+          { name: 'goal', description: 'Goal', input: { hint: 'objective' } },
+        ],
+      }) as never,
+    );
+    expect(kept).toEqual({
+      sessionUpdate: 'available_commands_update',
+      availableCommands: [
+        { type: 'command', name: 'status', description: 'Status' },
+        {
+          type: 'command',
+          name: 'goal',
+          description: 'Goal',
+          input: { type: 'text', hint: 'objective' },
+        },
+      ],
+    });
+  });
+
+  it('keeps info and usage updates', () => {
+    for (const kind of ['session_info_update', 'usage_update']) {
       const [kept] = toV2Updates(note({ sessionUpdate: kind, value: 1 }) as never);
       expect(kept).toMatchObject({ sessionUpdate: kind, value: 1 });
     }
@@ -133,6 +157,15 @@ describe('toV2Updates', () => {
 describe('stateUpdate', () => {
   it('builds the foreground state envelope', () => {
     expect(stateUpdate('running')).toEqual({ sessionUpdate: 'state_update', state: 'running' });
-    expect(stateUpdate('idle')).toEqual({ sessionUpdate: 'state_update', state: 'idle' });
+    expect(stateUpdate('idle')).toEqual({
+      sessionUpdate: 'state_update',
+      state: 'idle',
+      stopReason: 'end_turn',
+    });
+    expect(stateUpdate('idle', 'cancelled')).toEqual({
+      sessionUpdate: 'state_update',
+      state: 'idle',
+      stopReason: 'cancelled',
+    });
   });
 });

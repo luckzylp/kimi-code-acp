@@ -19,8 +19,7 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.0",
     "@moonshot-ai/kimi-code-sdk": "workspace:^",
-    "@moonshot-ai/agent-core-v2": "workspace:^",
-    "@agentclientprotocol/sdk-v1": "npm:@agentclientprotocol/sdk@1.3.0"
+    "@moonshot-ai/agent-core-v2": "workspace:^"
   },
   "devDependencies": {
     "vitest": "^4.1.4"

@@ -8,7 +8,7 @@ type Schema = { safeParse: (value: unknown) => { success: boolean; error?: { iss
 
 const zod = (await import(
   new URL(
-    '../node_modules/@agentclientprotocol/sdk-v1/dist/v2/schema/zod.gen.js',
+    '../node_modules/@agentclientprotocol/sdk/dist/v2/unstable/schema/zod.gen.js',
     import.meta.url,
   ).href
 )) as Record<string, Schema>;
@@ -111,7 +111,7 @@ describe('v2 wire contract', () => {
     expectValid(zod['zSetSessionConfigOptionResponse'], {
       configOptions: toV2ConfigOptions([v1ConfigOption]),
     }, 'set_config_option');
-    expectValid(zod['zPromptResponse'], {}, 'prompt');
+    expectValid(zod['zPromptResponse'], { messageId: 'message_test' }, 'prompt');
   });
 
   it('providers/list response matches the v2 schema', () => {
