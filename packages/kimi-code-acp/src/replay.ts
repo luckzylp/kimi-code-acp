@@ -52,8 +52,25 @@ interface ReplayMessage {
 export interface ReplayRecord {
   readonly type: string;
   readonly message?: ReplayMessage;
+  /** The engine's user-turn index for `message` records. */
+  readonly turnId?: number;
   /** Present on `goal_updated` records. */
   readonly snapshot?: GoalSnapshotLike | null;
+}
+
+/** The engine user-turn index of each replayed user message, by its id. */
+export function replayedTurnIndexByMessageId(
+  records: readonly ReplayRecord[],
+): Map<string, number> {
+  const turns = new Map<string, number>();
+  for (const record of records) {
+    if (record.type !== 'message' || record.message?.role !== 'user') continue;
+    const messageId = record.message.id;
+    if (typeof messageId === 'string' && typeof record.turnId === 'number') {
+      turns.set(messageId, record.turnId);
+    }
+  }
+  return turns;
 }
 
 /** Markers that wrap context nobody typed: reminders, task notices, local commands. */

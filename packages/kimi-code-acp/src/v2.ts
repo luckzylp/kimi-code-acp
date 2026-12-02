@@ -11,7 +11,7 @@
  * The v2 app is the draft API from the same @agentclientprotocol/sdk 2.12.x
  * package as v1 (entrypoint `experimental/v2/unstable`).
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
@@ -29,11 +29,13 @@ import {
   listSessions,
   logout,
   newSession,
+  persistPromptKeys,
   prompt,
   resumeSession,
   sessionInfo,
   sessionSurface,
   setConfigOption,
+  setTitleRequest,
   steerRequest,
   type AgentState,
 } from './agent';
@@ -105,6 +107,9 @@ export function createV2App(state: AgentState): { app: v2.AgentApp } {
     .onRequest('session/set_config_option', (context) =>
       guarded(() => setConfigOptionV2(state, context.params)),
     )
+    .onRequest('session/set_title', (context) =>
+      guarded(async () => (await setTitleRequest(state, context.params)) as never),
+    )
     .onRequest('session/prompt', (context) =>
       guarded(() => promptV2(state, context.params, context.signal)),
     )
@@ -157,6 +162,7 @@ export function initializeResponse(capabilities?: ClientCapabilities): v2.Initia
         delete: {},
         fork: {},
         additionalDirectories: {},
+        title: {},
       },
       // `providers/list` is served read-only; without this flag the method is
       // unadvertised and a client must get -32601.
@@ -539,18 +545,27 @@ async function promptV2(
   if (key !== undefined && (key.length === 0 || key.length > 255)) {
     throw v2.RequestError.invalidParams(undefined, 'idempotencyKey must be 1 to 255 characters');
   }
+  // Only the digest is stored: a raw key must never reach session metadata.
+  const keyHash =
+    key === undefined
+      ? undefined
+      : createHash('sha256').update(`${params.sessionId}\n${key}`).digest('hex');
   let keys = state.v2PromptKeys.get(params.sessionId);
   if (keys === undefined) {
     keys = new Map();
     state.v2PromptKeys.set(params.sessionId, keys);
   }
-  if (key !== undefined) {
-    const recorded = keys.get(key);
+  if (keyHash !== undefined) {
+    const recorded = keys.get(keyHash);
     if (recorded !== undefined) return { messageId: recorded } as never;
   }
 
-  const messageId = randomUUID();
-  if (key !== undefined) keys.set(key, messageId);
+  const messageId = keyHash === undefined ? randomUUID() : keyedMessageId(keyHash);
+  if (keyHash !== undefined) {
+    keys.set(keyHash, messageId);
+    // Durable even when the keyed prompt is the last thing before a restart.
+    await persistPromptKeys(entry.session, keys);
+  }
   // The user message is inserted before the receipt is sent; the client may
   // render the update before or after the response.
   await notifyUpdate(state, params.sessionId, {
@@ -560,7 +575,7 @@ async function promptV2(
   });
   await sendState(state, params.sessionId, 'running');
 
-  const run = prompt(state, params as never, signal);
+  const run = prompt(state, params as never, signal, messageId);
   void run
     .then(async (stop) => {
       await sendState(state, params.sessionId, 'idle', stop.stopReason);
@@ -573,6 +588,18 @@ async function promptV2(
       await sendState(state, params.sessionId, 'idle', 'refusal');
     });
   return { messageId } as never;
+}
+
+/** A stable UUIDv8 message id from the session/key digest (the raw key is never stored). */
+function keyedMessageId(hash: string): string {
+  const variant = ((parseInt(hash[16]!, 16) & 0x3) | 0x8).toString(16);
+  return [
+    hash.slice(0, 8),
+    hash.slice(8, 12),
+    `8${hash.slice(13, 16)}`,
+    `${variant}${hash.slice(17, 20)}`,
+    hash.slice(20, 32),
+  ].join('-');
 }
 
 /** Content v2 may insert: text/resource_link always, image/resource per initialize. */

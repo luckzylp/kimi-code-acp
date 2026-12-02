@@ -22,7 +22,7 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `session/new` | implemented | `src/agent.ts` — `additionalDirectories`; `mcpServers` become session-local engine servers whose tools reach the model |
 | `session/load` | implemented | resume + replay in `src/replay.ts`; `mcpServers` are connected before the resumed session starts |
 | `session/resume` | implemented | bind without replay; `mcpServers` honoured
-| `session/fork` | implemented | `harness.forkSession`; `mcpServers` honoured; a `cursorId` this session never issued is rejected with `-32602` (forking *at* a cursor is not implemented, so a valid cursor forks the whole session) |
+| `session/fork` | implemented | `harness.forkSession`; `mcpServers` honoured; a valid `cursorId` forks at the turn before that user message (`turnIndex`), and a cursor with no forkable turn boundary is rejected with `-32602` instead of falling back to a whole-session fork |
 | `session/list` | implemented | `harness.listSessions`; it never paginates, so any `cursor` is unissued and rejected with `-32602` |
 | `session/delete` | implemented | `harness.deleteSession`; deleting a session that is already gone succeeds silently |
 | `session/close` | implemented | disposes the bridge |
@@ -57,6 +57,7 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 | `session/new`, `resume`, `fork`, `list`, `delete`, `close` | implemented | delegated to the v1 session operations |
 | `session/prompt`, `session/cancel` | implemented | same run model; `state_update` running → idle around the run |
 | `session/set_config_option` | implemented | model / thinking / mode |
+| `session/set_title` | implemented | `harness.renameSession`; returns the trimmed title and emits `session_info_update` (`session.title` advertised) |
 | `providers/list` | implemented | the engine's configured providers (read-only) |
 | `providers/set`, `providers/disable` | rejected | the engine exposes no safe provider mutation to an agent |
 | `auth/login`, `auth/logout` | implemented | device-code flow / logout |
@@ -72,7 +73,9 @@ and its pre-beta shapes are gone. What that means:
 
 - `session/prompt` is an acceptance receipt with a `messageId`; turn completion
   is a `state_update` carrying the stop reason. `idempotencyKey` is recorded per
-  session and a retry returns the original `messageId` without a second insert.
+  session (a bounded journal in the session's custom metadata, keyed by a
+  digest) and a retry returns the original `messageId` without a second insert,
+  also after an agent restart.
 - `session/resume` accepts `replayFrom: {type: 'start'}`; it replays through the
   v1 loader, ends the replay with `replay_complete`, then sends
   `session_info_update` and the current state before the response.
@@ -82,9 +85,9 @@ and its pre-beta shapes are gone. What that means:
   `mcp/message`; the engine reaches them through the same stdio proxy v1 uses.
   Client-declared stdio and HTTP servers work directly.
 
-Known gaps: idempotency keys are not persisted across agent restarts; forking
-at a cursor still forks the whole session; prompt suggestions are not
-advertised in v2.
+Known gaps: the idempotency journal keeps the last 128 keys per session, so a
+key evicted from it may be replayed once; prompt suggestions are not advertised
+in v2.
 
 ## Client methods the agent calls
 

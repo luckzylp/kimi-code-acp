@@ -248,6 +248,10 @@ export class SessionBridge {
   private turnActive = false;
   /** The turn currently running, so a late end of it cannot settle a newer run. */
   private activeTurnId: number | undefined;
+  /** Prompt id announced before its `turn.started` arrives. */
+  private pendingPromptId: string | undefined;
+  /** Engine user-turn index of each user message, for `session/fork` at a cursor. */
+  private readonly turnByMessageId = new Map<string, number>();
   /** A turn the cancel already answered and is being stopped: its output is dropped. */
   private cancelledTurnId: number | undefined;
   /** Assistant text of the turn in progress, for the first-turn title context. */
@@ -343,11 +347,14 @@ export class SessionBridge {
    */
   steerAsRun(
     input: string | readonly PromptPart[],
-    options: { readonly onFirstTurnText?: (text: string) => void } = {},
+    options: {
+      readonly onFirstTurnText?: (text: string) => void;
+      readonly promptId?: string;
+    } = {},
   ): Promise<StopReason> {
     return new Promise<StopReason>((resolve, reject) => {
-      // Our own id, so the turn this prompt gets can be told from any other.
-      const promptId = randomUUID();
+      // Our own id (or the caller's), so this prompt's turn can be told from any other.
+      const promptId = options.promptId ?? randomUUID();
       const run: Run = {
         resolve,
         reject,
@@ -478,6 +485,9 @@ export class SessionBridge {
   trackUserMessage(messageId: string, options: { anchor?: CursorEntity; announce: boolean }): void {
     if (messageId.length === 0 || this.userMessageIds.includes(messageId)) return;
     this.userMessageIds.push(messageId);
+    // The first user message has no position before it, so it has no cursor (and
+    // therefore no `fork` capability a client could not use).
+    if (this.userMessageIds.length <= 1) return;
     if (!options.announce || this.options.cursors !== true || this.disposed) return;
     void this.post(
       options.anchor === undefined
@@ -496,6 +506,30 @@ export class SessionBridge {
 
   userMessageCount(): number {
     return this.userMessageIds.length;
+  }
+
+  /** Add persisted user-message → turn indexes read from a replay. */
+  mergeTurnIndexes(turns: ReadonlyMap<string, number>): void {
+    for (const [messageId, turnId] of turns) {
+      if (!this.turnByMessageId.has(messageId)) this.turnByMessageId.set(messageId, turnId);
+    }
+  }
+
+  /**
+   * The `turnIndex` that forks the history before `cursorId`, or undefined
+   * when the cursor names no forkable turn boundary. The engine retains turns
+   * up to and including the index, so a cursor on turn N forks through N-1.
+   */
+  forkTurnIndex(cursorId: string): number | undefined {
+    const messageId = messageIdOfCursor(cursorId);
+    if (messageId === undefined) return undefined;
+    const index = this.userMessageIds.indexOf(messageId);
+    if (index <= 0) return undefined;
+    const cursorTurn = this.turnByMessageId.get(messageId);
+    const previousTurn = this.turnByMessageId.get(this.userMessageIds[index - 1]!);
+    if (cursorTurn === undefined || previousTurn === undefined) return undefined;
+    if (previousTurn >= cursorTurn) return undefined;
+    return previousTurn;
   }
 
   /** Forget the messages from `index` on after they were undone. */
@@ -556,6 +590,7 @@ export class SessionBridge {
     options: {
       readonly goal?: boolean;
       readonly onFirstTurnText?: (text: string) => void;
+      readonly promptId?: string;
     } = {},
   ): Promise<StopReason> {
     if (this.run !== undefined && !this.run.settled) {
@@ -573,8 +608,12 @@ export class SessionBridge {
       this.run = run;
       const submission =
         skill === undefined
-          ? this.options.session.prompt(input as string | PromptPart[])
-          : this.options.session.promptWithSkills(input as string | PromptPart[], [skill]);
+          ? this.options.session.prompt(input as string | PromptPart[], {
+              ...(options.promptId === undefined ? {} : { promptId: options.promptId }),
+            })
+          : this.options.session.promptWithSkills(input as string | PromptPart[], [skill], {
+              ...(options.promptId === undefined ? {} : { promptId: options.promptId }),
+            });
       submission.then(
         (accepted) => {
           if (typeof accepted?.promptId === 'string') this.bindPromptId(run, accepted.promptId);
@@ -761,7 +800,10 @@ export class SessionBridge {
       // run: a held goal steps aside for it, and the run is promoted here when
       // `turn.started` did not already name the prompt id.
       this.yieldHoldToQueued(prompt.origin?.kind);
-      if (typeof prompt.promptId === 'string') this.pendingTaskNotices.delete(prompt.promptId);
+      if (typeof prompt.promptId === 'string') {
+        this.pendingPromptId = prompt.promptId;
+        this.pendingTaskNotices.delete(prompt.promptId);
+      }
       this.promoteQueued(prompt.promptId);
       // The same prompts the engine counts as undo anchors (its turnUndo.ts),
       // so a rewind drops exactly what the client was shown a cursor for.
@@ -779,6 +821,17 @@ export class SessionBridge {
         this.activeTurnId = event.turnId;
         this.cancelledTurnId = undefined;
         const startedPromptId = (event as { readonly promptId?: unknown }).promptId;
+        if (this.pendingPromptId !== undefined) {
+          // Only when this turn is the one that prompt announced; a turn with a
+          // different prompt id makes the pending one a stale cancellation.
+          if (typeof startedPromptId !== 'string' || startedPromptId === this.pendingPromptId) {
+            this.turnByMessageId.set(this.pendingPromptId, event.turnId);
+          }
+          this.pendingPromptId = undefined;
+        }
+        if (typeof startedPromptId === 'string') {
+          this.turnByMessageId.set(startedPromptId, event.turnId);
+        }
         if (typeof startedPromptId === 'string') this.pendingTaskNotices.delete(startedPromptId);
         this.taskEndedSinceTurn = false;
         this.turnAssistantText = '';
@@ -995,6 +1048,9 @@ export class SessionBridge {
         const origin = event.origin as { readonly kind?: string } | undefined;
         if ((origin === undefined || origin.kind === 'user') && typeof event.userMessageId === 'string') {
           this.trackUserMessage(event.userMessageId, { announce: false });
+          if (this.activeTurnId !== undefined) {
+            this.turnByMessageId.set(event.userMessageId, this.activeTurnId);
+          }
         }
         return;
       }

@@ -1134,11 +1134,180 @@ async function loadScenario() {
   }
 }
 
+/** v2 session/set_title renames the session and publishes the new title. */
+async function v2TitleScenario() {
+  await withAgent({ script: [{ kind: 'text', text: 'ok' }] }, async ({ agent, workDir }) => {
+    await agent.request('initialize', {
+      protocolVersion: 2,
+      info: { name: 'v2-title-client', version: '0.0.0' },
+    });
+    const created = await agent.request('session/new', { cwd: workDir });
+    const titled = await agent.request('session/set_title', {
+      sessionId: created.sessionId,
+      title: 'Renamed by v2',
+    });
+    if (titled.title !== 'Renamed by v2') throw new Error(`set_title answered ${titled.title}`);
+    await waitFor(
+      () =>
+        updates(agent).some(
+          (update) =>
+            update.sessionUpdate === 'session_info_update' && update.title === 'Renamed by v2',
+        ),
+      10_000,
+      'session_info_update for the v2 title',
+    );
+    const listed = await agent.request('session/list', {});
+    if (!(listed.sessions ?? []).some((session) => session.title === 'Renamed by v2')) {
+      throw new Error('session/list did not carry the new title');
+    }
+    ok('v2 session/set_title renamed the session');
+  });
+}
+
+/** A keyed v2 prompt is recognized after the agent process restarts. */
+async function idempotencyRestartScenario() {
+  const provider = await startFakeProvider({ script: [{ kind: 'text', text: 'first answer' }] });
+  const homeDir = writeFakeHome({ baseUrl: provider.baseUrl });
+  const workDir = mkdtempSync(join(tmpdir(), 'kimi-acp-idem-'));
+  const key = 'e2e-restart-key-0123456789';
+  let sessionId;
+  let messageId;
+  const first = spawnAgent(mainPath, { homeDir });
+  try {
+    await first.request('initialize', {
+      protocolVersion: 2,
+      info: { name: 'idem-first', version: '0.0.0' },
+    });
+    const created = await first.request('session/new', { cwd: workDir });
+    sessionId = created.sessionId;
+    const response = await first.request('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: 'remember this' }],
+      idempotencyKey: key,
+    });
+    messageId = response.messageId;
+    if (typeof messageId !== 'string') throw new Error('no messageId for the keyed prompt');
+    await waitFor(
+      () =>
+        first
+          .sessionUpdates()
+          .some((update) => update.sessionUpdate === 'state_update' && update.state === 'idle'),
+      30_000,
+      'first keyed turn idle',
+    );
+  } finally {
+    await first.close();
+  }
+  const second = spawnAgent(mainPath, { homeDir });
+  try {
+    await second.request('initialize', {
+      protocolVersion: 2,
+      info: { name: 'idem-second', version: '0.0.0' },
+    });
+    await second.request('session/resume', {
+      sessionId,
+      cwd: workDir,
+      replayFrom: { type: 'start' },
+    });
+    await waitFor(
+      () =>
+        second
+          .sessionUpdates()
+          .some(
+            (update) =>
+              update.sessionUpdate === 'user_message_chunk' && update.messageId === messageId,
+          ),
+      10_000,
+      'the keyed message in the replay',
+    );
+    const before = second
+      .sessionUpdates()
+      .filter(
+        (update) =>
+          update.sessionUpdate === 'user_message' ||
+          update.sessionUpdate === 'user_message_chunk',
+      ).length;
+    const retry = await second.request('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: 'remember this' }],
+      idempotencyKey: key,
+    });
+    if (retry.messageId !== messageId) {
+      throw new Error(`retry messageId ${retry.messageId} != ${messageId}`);
+    }
+    const after = second
+      .sessionUpdates()
+      .filter(
+        (update) =>
+          update.sessionUpdate === 'user_message' ||
+          update.sessionUpdate === 'user_message_chunk',
+      ).length;
+    if (after !== before) throw new Error('the retry inserted a second user message');
+    if (provider.requests.length !== 1) {
+      throw new Error(`the retry reached the model: ${provider.requests.length} requests`);
+    }
+    ok('v2 idempotencyKey survived the agent restart');
+  } finally {
+    await second.close();
+    await provider.close();
+    rmSync(homeDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+/** session/fork with a cursor keeps only the history before that turn. */
+async function forkCursorScenario() {
+  await withAgent(
+    {
+      script: [
+        { kind: 'text', text: 'first answer' },
+        { kind: 'text', text: 'second answer' },
+        { kind: 'text', text: 'third answer' },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      const sessionId = await newSession(agent, workDir, { session: { cursors: {} } });
+      for (const question of ['first question', 'second question', 'third question']) {
+        await agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: question }] }, 120_000);
+      }
+      const cursor = updates(agent)
+        .filter((update) => update.sessionUpdate === 'cursor_update')
+        .at(-1)?.cursorId;
+      if (typeof cursor !== 'string') throw new Error('no cursor was announced');
+      const fork = await agent.request('session/fork', {
+        sessionId,
+        cursorId: cursor,
+        cwd: workDir,
+        mcpServers: [],
+      });
+      await agent.request('session/load', {
+        sessionId: fork.sessionId,
+        cwd: workDir,
+        mcpServers: [],
+      });
+      const replayed = updates(agent)
+        .filter((update) => update.sessionUpdate === 'user_message_chunk')
+        .map((update) => update.content?.text ?? '')
+        .join('\n');
+      if (!replayed.includes('first question') || !replayed.includes('second question')) {
+        throw new Error(`fork lost history before the cursor: ${replayed}`);
+      }
+      if (replayed.includes('third question')) {
+        throw new Error(`fork kept history after the cursor: ${replayed}`);
+      }
+      ok('session/fork at a cursor kept exactly the history before it');
+    },
+  );
+}
+
 await turnScenario();
 await cancelScenario();
 await terminalScenario();
 await terminalDeltaScenario();
 await v2Scenario();
+await v2TitleScenario();
+await idempotencyRestartScenario();
+await forkCursorScenario();
 await surfaceScenario();
 await promptContentScenario();
 await planScenario();

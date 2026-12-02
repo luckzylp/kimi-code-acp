@@ -145,7 +145,7 @@ v2 不是独立实现：`agentProtocolRouter().withV1(app).withV2(v2App)` 在同
 | 更新翻译 | ✅ | tool_call → tool_call_update（+ terminal_update）；terminal_output → **base64** chunk（修复过）；notice/compaction/suggestions 直通 |
 | `tool_call_content_chunk` / `agent_message`（整段） | ❌ | v2 允许整段消息，本实现只发 chunk；客户端兼容 |
 
-**合理性判断**：把 v2 建成 v1 的投影是正确的工程选择（避免两套逻辑漂移），代价是 v2 独有的能力（nes、整段消息）天然缺失。v2 已迁到 `@agentclientprotocol/sdk@2.12` 的 `experimental/v2/unstable`：`session/prompt` 改为带 `messageId` 的受理回执，`state_update` 负责 turn 结束，`idempotencyKey` 与会话级 `replayFrom` 已接入。2.12 移除了 `mcp/connect`，ACP-transport MCP（`type: "acp"`）尚未实现，v2 目前以 `-32602` 拒绝这类 server。
+**合理性判断**：把 v2 建成 v1 的投影是正确的工程选择（避免两套逻辑漂移），代价是 v2 独有的能力（nes、整段消息）天然缺失。v2 已迁到 `@agentclientprotocol/sdk@2.12` 的 `experimental/v2/unstable`：`session/prompt` 改为带 `messageId` 的受理回执，`state_update` 负责 turn 结束，`idempotencyKey` 在 session 元数据中持久化（重启后仍识别），`replayFrom` 与 `session/set_title` 已接入，`session/fork` 的 cursor 会映射到 `turnIndex`。ACP-transport MCP（`type: "acp"`）通过 `McpOverAcpCaller` 提供。
 
 ---
 
@@ -184,7 +184,7 @@ v2 不是独立实现：`agentProtocolRouter().withV1(app).withV2(v2App)` 在同
 | P2 | R5 | 清空 TodoList 时 plan 未清空 | Zed 可能残留旧 plan | **已决定不改**：空 plan 更新与 `plan_removed` 都不发，保持只发非空 plan |
 | P2 | R6 | `fsRead/fsWrite` 读取但未用；声明了 `terminal` 能力的客户端（非 Zed）不会收到 terminal/* | 本地 agent 场景无害 | 文档注明"仅本地工作区" |
 | P2 | R7 | `providers/list` 的 `supported` 只含当前 type、`required` 恒 false | schema 语义是"agent 支持的协议列表" | 改为引擎支持的 7 种 type |
-| ✅ | R8 | v2 已迁到 2.12 `experimental/v2/unstable`（`messageId`、`state_update`、`idempotencyKey`、`replayFrom`） | 2.12 移除 `mcp/connect`；ACP-transport MCP 未实现，已用 `-32602` 拒绝 | 保持 v2 TCK 复跑 |
+| ✅ | R8 | v2 已迁到 2.12 `experimental/v2/unstable`（`messageId`、`state_update`、持久化 `idempotencyKey`、`replayFrom`、cursor fork、`set_title`、ACP-transport MCP） | 2.12 的 `mcp/connect` 已由 `type: "acp"` + `McpOverAcpCaller` 取代 | 保持 v2 TCK 复跑 |
 | P2 | R9 | `generateSessionTitle` 每轮最多 3 次尝试，但适配器侧 HTTP 失败后直接 fallback 并标记 `titled`，不会再试 | `maybeGenerateTitle` | 可接受（避免每轮打模型） |
 | ✅ | — | tool_call id 跨开始/完成一致；v2 terminal base64；v2 错误映射；approve_session 按规则；rewind 持久化 | 均有用例 | — |
 

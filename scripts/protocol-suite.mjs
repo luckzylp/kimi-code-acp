@@ -563,6 +563,208 @@ test('v2 document notifications are ignored', async () => {
 });
 
 
+test('v2 session/set_title renames the session', async () => {
+  await withAgent({ script: [{ kind: 'text', text: 'ok' }] }, async ({ agent, workDir }) => {
+    await boot(agent, { protocolVersion: 2 });
+    const created = await agent.request('session/new', { cwd: workDir });
+    const titled = await agent.request('session/set_title', {
+      sessionId: created.sessionId,
+      title: 'Renamed v2',
+    });
+    if (titled.title !== 'Renamed v2') throw new Error(`set_title answered ${titled.title}`);
+    await waitFor(
+      () =>
+        updates(agent).some(
+          (u) => u.sessionUpdate === 'session_info_update' && u.title === 'Renamed v2',
+        ),
+      'session_info_update for the new title',
+    );
+    const deadline = Date.now() + 5_000;
+    let listed = [];
+    while (Date.now() < deadline) {
+      const response = await agent.request('session/list', {});
+      listed = response.sessions ?? [];
+      if (listed.some((session) => session.sessionId === created.sessionId && session.title === 'Renamed v2')) return;
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+    }
+    throw new Error(`session/list did not carry the title: ${JSON.stringify(listed)}`);
+  });
+});
+
+test('v2 idempotencyKey survives an agent restart', async () => {
+  const provider = await startFakeProvider({ script: [{ kind: 'text', text: 'first answer' }] });
+  const homeDir = writeFakeHome({ baseUrl: provider.baseUrl });
+  const workDir = mkdtempSync(join(tmpdir(), 'kimi-acp-idem-'));
+  const key = 'restart-key-0123456789';
+  let sessionId;
+  let messageId;
+  const first = spawnAgent(mainPath, { homeDir });
+  try {
+    await boot(first, { protocolVersion: 2 });
+    const created = await first.request('session/new', { cwd: workDir });
+    sessionId = created.sessionId;
+    const response = await first.request('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: 'remember this' }],
+      idempotencyKey: key,
+    });
+    messageId = response.messageId;
+    if (typeof messageId !== 'string') throw new Error('no messageId for the keyed prompt');
+    await waitFor(
+      () => updates(first).some((u) => u.sessionUpdate === 'state_update' && u.state === 'idle'),
+      'first keyed turn idle',
+    );
+  } finally {
+    await first.close();
+  }
+  const second = spawnAgent(mainPath, { homeDir });
+  try {
+    await boot(second, { protocolVersion: 2 });
+    await second.request('session/resume', {
+      sessionId,
+      cwd: workDir,
+      replayFrom: { type: 'start' },
+    });
+    await waitFor(
+      () =>
+        updates(second).some(
+          (u) => u.sessionUpdate === 'user_message_chunk' && u.messageId === messageId,
+        ),
+      'the keyed message in the replay',
+    );
+    const before = updates(second).filter(
+      (u) => u.sessionUpdate === 'user_message' || u.sessionUpdate === 'user_message_chunk',
+    ).length;
+    const retry = await second.request('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: 'remember this' }],
+      idempotencyKey: key,
+    });
+    if (retry.messageId !== messageId) {
+      throw new Error(`retry messageId ${retry.messageId} != ${messageId}`);
+    }
+    const after = updates(second).filter(
+      (u) => u.sessionUpdate === 'user_message' || u.sessionUpdate === 'user_message_chunk',
+    ).length;
+    if (after !== before) throw new Error('the retry inserted a second user message');
+  } finally {
+    await second.close();
+    await provider.close();
+    rmSync(homeDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('session/fork at a cursor keeps only history before it', async () => {
+  await withAgent(
+    {
+      script: [
+        { kind: 'text', text: 'first answer' },
+        { kind: 'text', text: 'second answer' },
+        { kind: 'text', text: 'third answer' },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      await boot(agent, { capabilities: { session: { cursors: {} } } });
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'first question');
+      await prompt(agent, sessionId, 'second question');
+      await prompt(agent, sessionId, 'third question');
+      const cursor = updates(agent)
+        .filter((u) => u.sessionUpdate === 'cursor_update')
+        .at(-1)?.cursorId;
+      if (typeof cursor !== 'string') throw new Error('no cursor was announced');
+      const fork = await agent.request('session/fork', {
+        sessionId,
+        cursorId: cursor,
+        cwd: workDir,
+        mcpServers: [],
+      });
+      if (typeof fork.sessionId !== 'string') throw new Error('fork returned no sessionId');
+      await agent.request('session/load', {
+        sessionId: fork.sessionId,
+        cwd: workDir,
+        mcpServers: [],
+      });
+      const replayed = updates(agent)
+        .filter((u) => u.sessionUpdate === 'user_message_chunk')
+        .map((u) => u.content?.text ?? '')
+        .join('\n');
+      if (!replayed.includes('first question') || !replayed.includes('second question')) {
+        throw new Error(`fork lost history before the cursor: ${replayed}`);
+      }
+      if (replayed.includes('third question')) {
+        throw new Error(`fork kept the history after the cursor: ${replayed}`);
+      }
+    },
+  );
+});
+
+
+test('session/fork at a cursor survives an agent restart', async () => {
+  const provider = await startFakeProvider({
+    script: [
+      { kind: 'text', text: 'first answer' },
+      { kind: 'text', text: 'second answer' },
+      { kind: 'text', text: 'third answer' },
+    ],
+  });
+  const homeDir = writeFakeHome({ baseUrl: provider.baseUrl });
+  const workDir = mkdtempSync(join(tmpdir(), 'kimi-acp-fork-'));
+  let sessionId;
+  let cursor;
+  const first = spawnAgent(mainPath, { homeDir });
+  try {
+    await boot(first, { capabilities: { session: { cursors: {} } } });
+    const created = await first.request('session/new', { cwd: workDir, mcpServers: [] });
+    sessionId = created.sessionId;
+    for (const question of ['first question', 'second question', 'third question']) {
+      await first.request('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text: question }],
+      });
+    }
+    cursor = updates(first)
+      .filter((u) => u.sessionUpdate === 'cursor_update')
+      .at(-1)?.cursorId;
+    if (typeof cursor !== 'string') throw new Error('no cursor was announced');
+  } finally {
+    await first.close();
+  }
+  const second = spawnAgent(mainPath, { homeDir });
+  try {
+    await boot(second);
+    await second.request('session/resume', { sessionId, cwd: workDir, mcpServers: [] });
+    const fork = await second.request('session/fork', {
+      sessionId,
+      cursorId: cursor,
+      cwd: workDir,
+      mcpServers: [],
+    });
+    await second.request('session/load', {
+      sessionId: fork.sessionId,
+      cwd: workDir,
+      mcpServers: [],
+    });
+    const replayed = updates(second)
+      .filter((u) => u.sessionUpdate === 'user_message_chunk')
+      .map((u) => u.content?.text ?? '')
+      .join('\n');
+    if (!replayed.includes('first question') || !replayed.includes('second question')) {
+      throw new Error(`fork lost history before the cursor: ${replayed}`);
+    }
+    if (replayed.includes('third question')) {
+      throw new Error(`fork kept history after the cursor: ${replayed}`);
+    }
+  } finally {
+    await second.close();
+    await provider.close();
+    rmSync(homeDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+
 // --- session positive paths ------------------------------------------------
 
 test('session/load replays history and accepts a prompt', async () => {
@@ -1019,7 +1221,7 @@ test('a steered prompt cancelled with the run never runs as an orphan turn', asy
       // cancelled turn did or did not get as far as a model request.
       script: [
         { kind: 'tool', id: 'call_slow', name: 'Bash', arguments: JSON.stringify({ command: 'sleep 5; echo SLOW_DONE', description: 'slow' }) },
-        ...Array.from({ length: 4 }, () => ({ kind: 'text', text: 'LATE OUTPUT' })),
+        ...Array.from({ length: 12 }, () => ({ kind: 'text', text: 'LATE OUTPUT' })),
       ],
       delayMs: 100,
     },
@@ -1294,6 +1496,7 @@ test('rewind survives a reload: the dropped turn is not replayed', async () => {
     script: [
       { kind: 'text', text: 'first answer' },
       { kind: 'text', text: 'second answer' },
+      { kind: 'text', text: 'third answer' },
     ],
   });
   const homeDir = writeFakeHome({ baseUrl: provider.baseUrl });
@@ -1307,6 +1510,7 @@ test('rewind survives a reload: the dropped turn is not replayed', async () => {
     sessionId = await newSession(first, workDir);
     await prompt(first, sessionId, 'first question');
     await prompt(first, sessionId, 'second question');
+    await prompt(first, sessionId, 'third question');
     const cursor = first
       .sessionUpdates()
       .filter((update) => update.sessionUpdate === 'cursor_update')
@@ -1332,8 +1536,10 @@ test('rewind survives a reload: the dropped turn is not replayed', async () => {
       )
       .map((update) => update.content?.text ?? '')
       .join('\n');
-    if (!replayed.includes('first question')) throw new Error('the kept turn is missing from the reload');
-    if (replayed.includes('second question')) throw new Error('the rewound turn came back on reload');
+    if (!replayed.includes('first question') || !replayed.includes('second question')) {
+      throw new Error('the kept turns are missing from the reload');
+    }
+    if (replayed.includes('third question')) throw new Error('the rewound turn came back on reload');
     const cursors = second.sessionUpdates().filter((update) => update.sessionUpdate === 'cursor_update');
     if (cursors.length === 0) throw new Error('the reload announced no cursors');
     if (cursors[0].anchor?.type !== 'user_message') throw new Error('a replay cursor is not message-anchored');

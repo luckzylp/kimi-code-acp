@@ -121,7 +121,14 @@ import { log } from './log';
 import { listProviders } from './providers';
 import { McpBridge } from './mcp-bridge';
 import { buildPrompt } from './prompt';
-import { firstTypedPrompt, firstUserText, projectReplay, replayedUserMessageIds, type ReplayRecord } from './replay';
+import {
+  firstTypedPrompt,
+  firstUserText,
+  projectReplay,
+  replayedTurnIndexByMessageId,
+  replayedUserMessageIds,
+  type ReplayRecord,
+} from './replay';
 import {
   parseRewindRequest,
   REWIND_METHOD,
@@ -371,6 +378,47 @@ async function surface(
   };
 }
 
+/** Bounded, session-scoped journal of v2 idempotency key hashes. */
+const IDEMPOTENCY_METADATA_KEY = 'acpIdempotency';
+const MAX_IDEMPOTENCY_ENTRIES = 128;
+
+function storedPromptKeys(session: KimiSession): Map<string, string> {
+  const keys = new Map<string, string>();
+  const custom = session.getResumeState()?.sessionMetadata?.custom as
+    | Record<string, unknown>
+    | undefined;
+  const stored = custom?.[IDEMPOTENCY_METADATA_KEY] as { entries?: unknown } | undefined;
+  if (!Array.isArray(stored?.entries)) return keys;
+  for (const entry of stored.entries) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const [hash, messageId] = entry;
+    if (typeof hash === 'string' && typeof messageId === 'string') keys.set(hash, messageId);
+  }
+  return keys;
+}
+
+/**
+ * Persist the keys of a session's prompts in its custom metadata, where a
+ * resume or load reads them back after an agent restart. The journal is
+ * bounded: a key evicted from it may be replayed once.
+ */
+export async function persistPromptKeys(
+  session: KimiSession,
+  keys: ReadonlyMap<string, string>,
+): Promise<void> {
+  const entries = [...keys.entries()].slice(-MAX_IDEMPOTENCY_ENTRIES);
+  try {
+    await session.updateMetadata({
+      [IDEMPOTENCY_METADATA_KEY]: { entries },
+    });
+  } catch (error) {
+    log.warn('acp: failed to persist idempotency keys', {
+      sessionId: session.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 /** The stored title/timestamp for a registered session, for v2 session_info_update. */
 export function sessionInfo(
   state: AgentState,
@@ -540,6 +588,14 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
   state.deletedSessions.delete(session.id);
   const existing = state.sessions.get(session.id);
   if (existing !== undefined) return existing;
+  const storedKeys = storedPromptKeys(session);
+  if (storedKeys.size > 0) {
+    const keys = state.v2PromptKeys.get(session.id) ?? new Map<string, string>();
+    for (const [hash, messageId] of storedKeys) {
+      if (!keys.has(hash)) keys.set(hash, messageId);
+    }
+    state.v2PromptKeys.set(session.id, keys);
+  }
   let entry: SessionEntry | undefined;
   const bridge = new SessionBridge({
     sessionId: session.id,
@@ -644,6 +700,7 @@ export async function loadSession(state: AgentState, params: LoadSessionRequest)
   const entry = await registerSession(state, session);
   keepExistingTitle(entry);
   const records = (session.getResumeState()?.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
+  entry.bridge.mergeTurnIndexes(replayedTurnIndexByMessageId(records));
   // `/title` generates from the session's own prompt, which a restored session
   // no longer has in memory: the replay carries it. Normalized here so every
   // later generator call can trust `firstUserText` as already preprocessed.
@@ -691,6 +748,11 @@ export async function resumeSession(
   }
   if (bootstrap !== undefined) state.mcpBootstrap.set(session.id, bootstrap);
   const entry = await registerSession(state, session);
+  const resumedRecords = (session.getResumeState()?.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
+  entry.bridge.mergeTurnIndexes(replayedTurnIndexByMessageId(resumedRecords));
+  for (const messageId of replayedUserMessageIds(resumedRecords)) {
+    entry.bridge.trackUserMessage(messageId, { announce: false });
+  }
   keepExistingTitle(entry);
   const { configOptions, modes } = await surface(state, session);
   scheduleSurfaceUpdates(entry);
@@ -768,21 +830,25 @@ export async function closeSession(state: AgentState, params: CloseSessionReques
 
 /** `session/fork`: a new engine session seeded from this one's history. */
 export async function forkSession(state: AgentState, params: ForkSessionRequest): Promise<ForkSessionResponse> {
-  // A cursor this session never issued must be rejected (-32602), not treated
-  // as if it had been omitted. Forking *at* a cursor is not implemented yet:
-  // a valid cursor forks the whole session.
+  // A cursor the session never issued, or one that names no turn boundary we
+  // can fork at, is rejected (-32602); never fall back to a whole-session fork.
   const cursorId = params.cursorId ?? undefined;
+  let turnIndex: number | undefined;
   if (cursorId !== undefined) {
     const parent = state.sessions.get(params.sessionId);
-    if (parent === undefined || parent.bridge.rewindIndex(cursorId) === undefined) {
-      throw RequestError.invalidParams(undefined, `unknown cursor: ${cursorId}`);
+    turnIndex = parent?.bridge.forkTurnIndex(cursorId);
+    if (turnIndex === undefined) {
+      throw RequestError.invalidParams({ cursorId }, `no forkable cursor: ${cursorId}`);
     }
   }
   const harness = await harnessOf(state);
   const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
   let forked: Awaited<ReturnType<KimiHarness['forkSession']>>;
   try {
-    forked = await harness.forkSession({ id: params.sessionId });
+    forked = await harness.forkSession({
+      id: params.sessionId,
+      ...(turnIndex === undefined ? {} : { turnIndex }),
+    });
   } catch (error) {
     if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
     throw error;
@@ -1226,6 +1292,7 @@ export async function prompt(
   state: AgentState,
   params: PromptRequest,
   signal: AbortSignal,
+  promptId?: string,
 ): Promise<PromptResponse> {
   const entry = state.sessions.get(params.sessionId);
   if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
@@ -1276,6 +1343,7 @@ export async function prompt(
         const armed = beginAutoTitle(entry, reply.goal);
         const run = entry.bridge.prompt([{ type: 'text', text: reply.goal }], undefined, {
           goal: true,
+          ...(promptId === undefined ? {} : { promptId }),
           ...(armed ? { onFirstTurnText: (text: string) => finishAutoTitle(state, entry, text) } : {}),
         });
         try {
@@ -1318,6 +1386,7 @@ export async function prompt(
     const onSteerAbort = (): void => entry.bridge.cancel();
     signal.addEventListener('abort', onSteerAbort, { once: true });
     const run = entry.bridge.steerAsRun(parts, {
+      ...(promptId === undefined ? {} : { promptId }),
       ...(armed ? { onFirstTurnText: (text: string) => finishAutoTitle(state, entry, text) } : {}),
     });
     try {
@@ -1338,6 +1407,7 @@ export async function prompt(
   };
   signal.addEventListener('abort', onAbort, { once: true });
   const run = entry.bridge.prompt(parts, skill, {
+    ...(promptId === undefined ? {} : { promptId }),
     ...(armed ? { onFirstTurnText: (text: string) => finishAutoTitle(state, entry, text) } : {}),
   });
   try {
