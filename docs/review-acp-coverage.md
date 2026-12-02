@@ -95,7 +95,7 @@
 | `tool_call` / `tool_call_update` | ✅ | id 为 `${turnId}:${toolCallId}`，开始/完成/失败一致；diff/content/locations/rawInput 投影 |
 | `current_mode_update` / `config_option_update` | ✅ | |
 | `available_commands_update` | ✅ | 内置（18 个，`add-dir` 隐藏）+ skills + plugin commands |
-| `usage_update` | ✅ | setup 后与每轮结束 |
+| `usage_update` | ✅ | setup、turn 中（step/tool 节流）、turn 结束、压缩完成；相同快照不重复 |
 | `plan` / `plan_update` | ✅ | TodoList → plan |
 | `plan_removed` | ❌ | TodoList 清空时未发；Zed 会残留旧 plan（P2） |
 | `notice` | ✅ | 声明 `session.notices` 时结构化，否则退化为消息 |

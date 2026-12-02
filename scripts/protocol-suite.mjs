@@ -1464,6 +1464,57 @@ test('v2 command failures are structured notices', async () => {
 });
 
 
+test('manual /compact refreshes usage after completion', async () => {
+  await withAgent(
+    { script: [{ kind: 'text', text: 'first answer' }, { kind: 'text', text: 'summary' }] },
+    async ({ agent, workDir }) => {
+      const capabilities = zedCapabilities();
+      capabilities.session.compaction = {};
+      await boot(agent, { capabilities });
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'hello');
+      const usages = () => updates(agent).filter((u) => u.sessionUpdate === 'usage_update');
+      await waitFor(
+        () => usages().some((u) => typeof u.used === 'number' && u.used > 0),
+        'usage after the first turn',
+      );
+      const before = usages().length;
+      await prompt(agent, sessionId, '/compact');
+      await waitFor(
+        () =>
+          updates(agent).some(
+            (u) => u.sessionUpdate === 'compaction_update' && u.status === 'completed',
+          ),
+        'compaction completion',
+        30_000,
+      );
+      await waitFor(
+        () => usages().length > before,
+        'usage_update after compaction',
+        10_000,
+      );
+      const after = usages().at(-1);
+      if (typeof after?.used !== 'number') {
+        throw new Error('the compaction usage_update carried no used');
+      }
+      // The pushed snapshot must agree with the session's own status, not just
+      // repeat the pre-compaction number.
+      await prompt(agent, sessionId, '/status');
+      const contexts = [...lastText(agent).matchAll(/Context: ([\d,]+) \/ ([\d,]+)/g)];
+      const latest = contexts.at(-1);
+      if (latest === undefined) throw new Error('session/status carried no context line');
+      const expectedUsed = Number(latest[1].replaceAll(',', ''));
+      const expectedSize = Number(latest[2].replaceAll(',', ''));
+      if (after.used !== expectedUsed || after.size !== expectedSize) {
+        throw new Error(
+          `compaction usage ${after.used}/${after.size} disagrees with status ${expectedUsed}/${expectedSize}`,
+        );
+      }
+    },
+  );
+});
+
+
 test('permission options carry the kinds Zed renders', async () => {
   await withAgent(
     {

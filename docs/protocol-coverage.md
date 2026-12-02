@@ -113,7 +113,7 @@ in v2.
 | `current_mode_update` | implemented | `session/set_mode` |
 | `config_option_update` | implemented | model / thinking / mode changes |
 | `session_info_update` | implemented | generated/fallback/user titles and `updatedAt`; the engine's prompt-derived placeholder is filtered |
-| `usage_update` | implemented | after setup, each turn end, and configuration changes |
+| `usage_update` | implemented | after setup, during a turn (throttled on model steps and tool results), at turn end, after compaction, and on configuration changes; an unchanged snapshot is not repeated |
 | `prompt_suggestions_update` | v1 only | after each turn when the client advertises `session.promptSuggestions` and the engine's `prompt_prediction` experiment is on; the pinned v2 draft's parser does not carry that client capability, so v2 sessions do not announce it (the translator already passes the update through for when the draft moves) |
 | `cursor_update` | implemented | one per user prompt when the client advertises `session.cursors`; live prompts anchor after the previous entity, replayed ones before their message |
 | `notice` | implemented | engine errors/warnings and failed commands when the client advertises `session.notices` (always on v2); a transcript message is the fallback |

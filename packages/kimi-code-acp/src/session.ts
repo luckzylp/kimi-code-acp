@@ -266,6 +266,14 @@ export class SessionBridge {
   private readonly activeChildTurns = new Set<string>();
   /** A conversation compaction in progress. */
   private compacting = false;
+  /** Last usage snapshot sent, so an unchanged refresh is not repeated. */
+  private lastUsage: { used: number; size: number } | undefined;
+  /** Trailing coalescer for step/tool usage refreshes. */
+  private usageTimer: ReturnType<typeof setTimeout> | undefined;
+  private usageInFlight = false;
+  private usageQueued = false;
+  private usageForce = false;
+  private usageUsed: number | undefined;
   /** Task-completed notifications queued by the engine, not yet in a turn. */
   private readonly pendingTaskNotices = new Set<string>();
   /**
@@ -625,23 +633,85 @@ export class SessionBridge {
     });
   }
 
-  /** Push `usage_update` from the engine's live context counters. */
-  async emitUsage(): Promise<void> {
+  /**
+   * Push `usage_update` from the engine's live context counters.
+   *
+   * Reads are coalesced: one is in flight at a time, and a step/tool refresh
+   * waits at most 250 ms. A forced refresh (turn end, compaction) bypasses the
+   * throttle. An unchanged snapshot is skipped unless forced.
+   */
+  async emitUsage(options: { force?: boolean; used?: number } = {}): Promise<void> {
     if (this.disposed) return;
+    if (options.force === true) this.cancelUsageTimer();
+    if (this.usageInFlight) {
+      this.usageQueued = true;
+      this.usageForce ||= options.force === true;
+      if (options.used !== undefined) this.usageUsed = options.used;
+      return;
+    }
+    this.usageInFlight = true;
     try {
-      const status = await this.options.session.getStatus();
-      if (status.maxContextTokens <= 0) return;
+      let size: number;
+      let used: number;
+      try {
+        const status = await this.options.session.getStatus();
+        size = status.maxContextTokens;
+        used = options.used ?? status.contextTokens;
+      } catch (error) {
+        if (options.used === undefined || this.lastUsage === undefined) {
+          log.warn('acp: failed to push usage_update', {
+            sessionId: this.sessionId,
+            error: describe(error),
+          });
+          return;
+        }
+        // A compaction result can carry the post-compaction count even when the
+        // status read races the engine's own bookkeeping.
+        size = this.lastUsage.size;
+        used = options.used;
+      }
+      if (size <= 0) return;
+      if (!options.force && this.lastUsage?.used === used && this.lastUsage.size === size) {
+        return;
+      }
+      this.lastUsage = { used, size };
       await this.post({
         sessionId: this.options.sessionId,
         update: {
           sessionUpdate: 'usage_update',
-          used: status.contextTokens,
-          size: status.maxContextTokens,
+          used,
+          size,
         },
       });
     } catch (error) {
       log.warn('acp: failed to push usage_update', { sessionId: this.sessionId, error: describe(error) });
+    } finally {
+      this.usageInFlight = false;
+      if (this.usageQueued) {
+        this.usageQueued = false;
+        const force = this.usageForce;
+        this.usageForce = false;
+        const used = this.usageUsed;
+        this.usageUsed = undefined;
+        void this.emitUsage({ force, ...(used === undefined ? {} : { used }) });
+      }
     }
+  }
+
+  /** Coalesce a usage refresh from a step or tool result. */
+  private scheduleUsage(): void {
+    if (this.disposed || this.usageTimer !== undefined) return;
+    this.usageTimer = setTimeout(() => {
+      this.usageTimer = undefined;
+      void this.emitUsage();
+    }, 250);
+    this.usageTimer.unref?.();
+  }
+
+  private cancelUsageTimer(): void {
+    if (this.usageTimer === undefined) return;
+    clearTimeout(this.usageTimer);
+    this.usageTimer = undefined;
   }
 
   /** Advertise the session's skills as slash commands. */
@@ -752,6 +822,7 @@ export class SessionBridge {
     this.compacting = false;
     this.deferred = undefined;
     this.cancelDeferredTimer();
+    this.cancelUsageTimer();
     this.goalHold = undefined;
     this.cancelledPrompts.clear();
     this.cancelledRunAwaitingId = undefined;
@@ -945,6 +1016,12 @@ export class SessionBridge {
       }
       case 'tool.result': {
         this.toolCalls.result(event);
+        this.scheduleUsage();
+        return;
+      }
+      case 'turn.step.completed': {
+        // A model step just grew the context; refresh at most every 250 ms.
+        this.scheduleUsage();
         return;
       }
       case 'turn.ended': {
@@ -956,6 +1033,7 @@ export class SessionBridge {
         );
         this.assistant.flushNow();
         this.thought.flushNow();
+        void this.emitUsage({ force: true });
         this.messageId = undefined;
         const run = this.run;
         // The ended turn belonged to an adopted engine turn: the adopted run
@@ -1162,6 +1240,7 @@ export class SessionBridge {
         if (typeof result?.compactedCount === 'number') lines.push(`- Messages compacted: ${String(result.compactedCount)}`);
         if (typeof result?.tokensBefore === 'number') lines.push(`- Tokens before: ${String(result.tokensBefore)}`);
         if (typeof result?.tokensAfter === 'number') lines.push(`- Tokens after: ${String(result.tokensAfter)}`);
+        void this.emitUsage({ force: true });
         if (this.options.compaction === true && this.compactionId !== undefined) {
           void this.outbox.push(
             compactionUpdate(this.options.sessionId, this.compactionId, 'completed', lines.join('\n')),
@@ -1182,6 +1261,7 @@ export class SessionBridge {
           return;
         }
         void this.outbox.push(notice(this.options.sessionId, 'Compaction cancelled.'));
+        void this.emitUsage({ force: true });
         return;
       }
       case 'compaction.blocked': {
@@ -1197,6 +1277,7 @@ export class SessionBridge {
           return;
         }
         void this.outbox.push(notice(this.options.sessionId, blocked));
+        void this.emitUsage({ force: true });
         return;
       }
       case 'error': {

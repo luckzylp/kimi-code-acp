@@ -160,8 +160,9 @@ verified end to end.** Present today:
   advertises list/delete/fork/resume/close/title
 - **session surface**: model / thinking / mode config options,
   `session/set_config_option`, `session/set_mode`, skills advertised as slash
-  commands, `usage_update` after setup and each turn, and
-  `session_info_update` from a generated, user-set or restored title
+  commands, `usage_update` after setup, during a turn, at turn end and after
+  compaction, and `session_info_update` from a generated, user-set or restored
+  title
 - **prompt content**: text, images (attached to the engine's media store),
   `resource_link` files read on the host and inlined, and embedded resources
 - **cancellation everywhere**: a run, and a permission dialog left open when the
