@@ -62,55 +62,20 @@ export interface ModelEntry {
 const MANAGED_PROVIDER = 'managed:kimi-code';
 
 /**
- * Display names for the providers Zed and the TUI already brand. Other keys
- * stay as the user wrote them in config.toml.
- */
-const PROVIDER_LABELS: Readonly<Record<string, string>> = {
-  anthropic: 'Anthropic',
-  deepseek: 'DeepSeek',
-  google: 'Google',
-  groq: 'Groq',
-  mistral: 'Mistral',
-  ollama: 'Ollama',
-  openai: 'OpenAI',
-  openrouter: 'OpenRouter',
-  moonshot: 'Moonshot',
-  xai: 'xAI',
-};
-
-/**
  * A provider key as a human label. Mirrors the TUI's `providerDisplayName`:
- * the managed OAuth provider is the product itself, any other `managed:`
- * provider drops the internal prefix, and known providers get their brand
- * capitalization.
+ * the managed OAuth provider is the product itself, and any other `managed:`
+ * provider drops the internal prefix. Everything else is the config key.
  */
 function providerLabel(provider: string): string {
   if (provider === MANAGED_PROVIDER) return 'Kimi Code';
   if (provider.startsWith('managed:')) return provider.slice('managed:'.length);
-  return PROVIDER_LABELS[provider.toLowerCase()] ?? provider;
+  return provider;
 }
 
 /** `smitai/deepseek-flash` → `smitai`; a bare alias has no prefix. */
 function providerOfAlias(alias: string): string | undefined {
   const slash = alias.indexOf('/');
   return slash > 0 ? alias.slice(0, slash) : undefined;
-}
-
-/**
- * Drop a `provider/` prefix from a label. The provider is already the group
- * header, so repeating it inside every row is noise (`smitai/smitai/glm-5.4`).
- * A provider key often carries a transport suffix (`astraflow_openai`), so a
- * prefix that is the key up to an underscore counts too.
- */
-function withoutProviderPrefix(value: string, provider: string | undefined): string {
-  if (provider === undefined || provider.length === 0) return value;
-  const slash = value.indexOf('/');
-  if (slash <= 0) return value;
-  const prefix = value.slice(0, slash);
-  if (prefix === provider || provider.startsWith(`${prefix}_`)) {
-    return value.slice(slash + 1);
-  }
-  return value;
 }
 
 type ModelSelectOptions = SessionConfigSelectOption[] | SessionConfigSelectGroup[];
@@ -160,7 +125,7 @@ export function buildConfigOptions(
       : [
           {
             id: current,
-            name: withoutProviderPrefix(current, aliasProvider),
+            name: current,
             ...(aliasProvider === undefined ? {} : { provider: aliasProvider }),
             ...(aliasModel === undefined || aliasModel.length === 0 ? {} : { model: aliasModel }),
           },
@@ -219,12 +184,11 @@ export function modelEntries(config: unknown): ModelEntry[] {
       const item = record[key];
       return typeof item === 'string' && item.length > 0 ? item : undefined;
     };
-    // The label is the user-facing `display_name` from config.toml; when a
-    // model has none, the provider-side model id is the next best name. The
-    // provider is the group header, so a `provider/` prefix is dropped.
+    // The label is the user-facing `display_name` from config.toml, exactly as
+    // written; when a model has none, the provider-side model id is next.
     const provider = string('provider') ?? string('providerId');
     const model = string('model');
-    const name = withoutProviderPrefix(string('displayName') ?? model ?? alias, provider);
+    const name = string('displayName') ?? model ?? alias;
     const efforts = Array.isArray(record['supportEfforts'])
       ? record['supportEfforts'].filter((item): item is string => typeof item === 'string')
       : undefined;

@@ -50,7 +50,7 @@ describe('modelEntries', () => {
     expect(entries).toEqual([
       {
         id: 'deepseek/deepseek-v4-pro',
-        name: 'deepseek-v4-pro',
+        name: 'deepseek/deepseek-v4-pro',
         provider: 'deepseek',
         model: 'deepseek/deepseek-v4-pro',
         supportEfforts: ['high'],
@@ -59,23 +59,15 @@ describe('modelEntries', () => {
     ]);
   });
 
-  it('drops the provider prefix from the label, since the provider is the heading', () => {
+  it('keeps the display name exactly as written under its provider group', () => {
     const entries = modelEntries({
       models: {
         'smitai/glm-5.4': { provider: 'smitai', model: 'glm-5.4', displayName: 'smitai/glm-5.4' },
-        'astraflow_openai/glm-5.2': {
-          provider: 'astraflow_openai',
-          displayName: 'astraflow/glm-5.2',
-        },
         other: { provider: 'smitai', displayName: 'sensenova/glm-5.2' },
       },
     });
 
-    expect(entries.map((entry) => entry.name)).toEqual([
-      'glm-5.4',
-      'glm-5.2',
-      'sensenova/glm-5.2',
-    ]);
+    expect(entries.map((entry) => entry.name)).toEqual(['smitai/glm-5.4', 'sensenova/glm-5.2']);
   });
 
   it('falls back display_name → model → alias, and provider → providerId', () => {
@@ -104,13 +96,13 @@ describe('model config option', () => {
   const models: ModelEntry[] = [
     {
       id: 'smitai/deepseek-flash',
-      name: 'deepseek-v4.1-flash',
+      name: 'smitai/deepseek-v4.1-flash',
       provider: 'smitai',
       model: 'smitai/deepseek-flash',
     },
     {
       id: 'smitai/glm-5.4',
-      name: 'glm-5.4',
+      name: 'smitai/glm-5.4',
       provider: 'smitai',
       model: 'smitai/glm-5.4',
     },
@@ -122,7 +114,7 @@ describe('model config option', () => {
     },
     {
       id: 'deepseek/deepseek-v4-pro',
-      name: 'deepseek-v4-pro',
+      name: 'deepseek/deepseek-v4-pro',
       provider: 'deepseek',
       model: 'deepseek/deepseek-v4-pro',
     },
@@ -136,8 +128,8 @@ describe('model config option', () => {
         group: 'smitai',
         name: 'smitai',
         options: [
-          { value: 'smitai/deepseek-flash', name: 'deepseek-v4.1-flash' },
-          { value: 'smitai/glm-5.4', name: 'glm-5.4' },
+          { value: 'smitai/deepseek-flash', name: 'smitai/deepseek-v4.1-flash' },
+          { value: 'smitai/glm-5.4', name: 'smitai/glm-5.4' },
         ],
       },
       {
@@ -147,8 +139,8 @@ describe('model config option', () => {
       },
       {
         group: 'deepseek',
-        name: 'DeepSeek',
-        options: [{ value: 'deepseek/deepseek-v4-pro', name: 'deepseek-v4-pro' }],
+        name: 'deepseek',
+        options: [{ value: 'deepseek/deepseek-v4-pro', name: 'deepseek/deepseek-v4-pro' }],
       },
     ]);
   });
@@ -196,10 +188,10 @@ describe('model config option', () => {
       'crazyrouter',
       'smitai',
       'astraflow_openai',
-      'DeepSeek',
+      'deepseek',
     ]);
     expect(option.options[0]?.options).toEqual([
-      { value: 'crazyrouter/gpt-6-luna', name: 'gpt-6-luna' },
+      { value: 'crazyrouter/gpt-6-luna', name: 'crazyrouter/gpt-6-luna' },
     ]);
   });
 

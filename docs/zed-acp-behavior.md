@@ -42,9 +42,8 @@ each case exists.
 Zed renders ACP's grouped select shape (`SessionConfigSelectGroup`) as section
 headers in the model picker, so the adapter groups model options by the
 provider each model points at in `config.toml` (`models.*.provider`) and names
-each option with `display_name`, falling back to the provider-side `model` id;
-the provider prefix is dropped from the label, since the header already names
-it. A single provider stays a flat list, where a lone header would add nothing.
+each option with `display_name`, falling back to the provider-side `model` id.
+A single provider stays a flat list, where a lone header would add nothing.
 
 ## Permissions
 
