@@ -27,7 +27,7 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `session/delete` | implemented | `harness.deleteSession`; deleting a session that is already gone succeeds silently |
 | `session/close` | implemented | disposes the bridge |
 | `session/set_mode` | implemented | default / plan / auto / yolo → planMode + permission |
-| `session/set_config_option` | implemented | model, thinking, mode |
+| `session/set_config_option` | implemented | model, thinking, mode; the model select is grouped by `models.*.provider`; each option is named by `display_name` (falling back to `model`) with the provider prefix dropped |
 | `session/prompt` | implemented | run model, text/image/resource blocks |
 | `session/cancel` | implemented | cancels the run, including a pending permission dialog |
 | `$/cancel_request` | implemented | the SDK aborts the request signal; the handler cancels the run |

@@ -37,6 +37,15 @@ each case exists.
   `elicitation/create` (form and URL modes). This adapter only uses permissions
   and elicitation by design (ADR Decision 3).
 
+## Config options
+
+Zed renders ACP's grouped select shape (`SessionConfigSelectGroup`) as section
+headers in the model picker, so the adapter groups model options by the
+provider each model points at in `config.toml` (`models.*.provider`) and names
+each option with `display_name`, falling back to the provider-side `model` id;
+the provider prefix is dropped from the label, since the header already names
+it. A single provider stays a flat list, where a lone header would add nothing.
+
 ## Permissions
 
 Zed renders every option and accepts the outcome `selected {optionId}` or
