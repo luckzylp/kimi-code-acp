@@ -5,3 +5,7 @@ build/
 .pnpm-store/
 *.log
 .DS_Store
+.tck/
+.uv-cache/
+.uv-python/
+.npm-cache/
