@@ -1,10 +1,10 @@
 # ACP protocol coverage
 
 Audit of the adapter against the ACP schemas shipped with
-`@agentclientprotocol/sdk@2.12.0` (v1 uses its `unstable` surface,
+`@agentclientprotocol/sdk@2.12.1` (v1 uses its `unstable` surface,
 `schema/v1/schema.unstable.json`; v2 uses `experimental/v2/unstable`, the
 `v2.0.0-beta` draft of the same release), as of
-`@moonshot-ai/kimi-code-acp@0.33.0` on `@moonshot-ai/kimi-code@2.8.1`.
+`@moonshot-ai/kimi-code-acp@0.37.0` on `@moonshot-ai/kimi-code@2.9.0`.
 
 Legend: **implemented** — advertised and handled; **not used** — the client
 capability exists, but this agent intentionally does not use it; **not
@@ -26,9 +26,9 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `session/list` | implemented | `harness.listSessions`; it never paginates, so any `cursor` is unissued and rejected with `-32602` |
 | `session/delete` | implemented | `harness.deleteSession`; deleting a session that is already gone succeeds silently |
 | `session/close` | implemented | disposes the bridge |
-| `session/set_mode` | implemented | default / plan / auto / yolo → planMode + permission |
+| `session/set_mode` | implemented | default / plan / auto / yolo → planMode + permission; the picker also follows the engine when it moves the mode itself — approving a reviewed plan, a slash command in another client, a restored session (`agent.status.updated`) |
 | `session/set_config_option` | implemented | model, thinking, mode; the model select is grouped by `models.*.provider`; each option is named by `display_name` (falling back to `model`) |
-| `session/prompt` | implemented | run model, text/image/resource blocks |
+| `session/prompt` | implemented | run model, text/image/resource blocks. A turn that fails after it started answers with a JSON-RPC error — `authRequired` for a sign-in problem, otherwise `-32603` with the engine's code in `data.code` — instead of a silent `end_turn`; a response the provider's content filter blocked stays `refusal`, and a turn that fails after `session/cancel` stays `cancelled` (`src/turn-end.ts`) |
 | `session/cancel` | implemented | cancels the run, including a pending permission dialog |
 | `$/cancel_request` | implemented | the SDK aborts the request signal; the handler cancels the run |
 | `_session/steering` (extension) | implemented | answers `injected` for a running turn (the engine queues the message as the next turn); `startedNewTurn` when idle; `promptRequired` opt-in; advertised via `initialize._meta.steering` |
@@ -68,7 +68,7 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 ### v2 draft surface (2.12)
 
 The v2 app is the `experimental/v2/unstable` API of
-`@agentclientprotocol/sdk@2.12.0` (the v2.0.0-beta draft). The 1.3.0-era alias
+`@agentclientprotocol/sdk@2.12.1` (the v2.0.0-beta draft). The 1.3.0-era alias
 and its pre-beta shapes are gone. What that means:
 
 - `session/prompt` is an acceptance receipt with a `messageId`; turn completion
@@ -93,11 +93,23 @@ in v2.
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `session/request_permission` | implemented | approve once / approve for session / reject |
-| `elicitation/create` | implemented | AskUserQuestion: one form for all 1–4 questions, titled options with descriptions, multi-select, and a per-question Other field; the request names the visible tool call and is cancelled with `$/cancel_request` when the turn stops. Without form support the question is dismissed and the model can ask in prose (a permission prompt is not a question; the SDK cannot carry the engine's `NOT_IMPLEMENTED` error) |
+| `session/request_permission` | implemented | approve once / approve for session / reject. The tool card it names carries the complete command, the directory it runs in and the file it touches (a diff block for an edit), and the request is sent only after the update that shows that card |
+| `elicitation/create` | implemented | sent after the update that shows the tool call it belongs to. AskUserQuestion: one form for all 1–4 questions, titled options with descriptions, multi-select, and a per-question Other field; the request names the visible tool call and is cancelled with `$/cancel_request` when the turn stops. Without form support the question is dismissed and the model can ask in prose (a permission prompt is not a question; the SDK cannot carry the engine's `NOT_IMPLEMENTED` error) |
 | `fs/read_text_file`, `fs/write_text_file` | not used | the engine reads and writes in-process (ADR Decision 3) |
 | `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | not used | command execution belongs to the engine; the client gets a display terminal through `_meta` (`terminal_info`, `terminal_output` or `terminal_output_delta`, `terminal_exit`) |
 | `mcp/message` | implemented | ACP-transport MCP servers (`type: "acp"`) send request-scoped messages through `McpOverAcpCaller`; server-initiated notifications reach the request's bridge. Client-declared stdio/HTTP servers run directly as session-local engine servers |
+
+**Client-declared MCP servers and the frozen tool baseline (2.9.0).** The engine
+snapshots the loop's tool list when a session starts and keeps it fixed for the
+prompt-cache prefix, so a server attached to a live session sits outside it: it
+connects, `/mcp` lists it, and the model is told about its tools in a reminder,
+but they are top-level tools only for a model that declares
+`dynamically_loaded_tools` (it then loads them with `select_tools`). Before
+2.9.0 an unpersisted `addSessionMcpServer` leaked into sibling sessions of the
+same directory, which is why this adapter seeded a throwaway session; that leak
+is gone, and the public SDK exposes no way to pass `mcpServers` at session
+creation (the `klient` layer the official server uses does). stdio servers are
+declared with `environment_id: "local"`, which 2.9.0 requires.
 
 ## Session updates
 
@@ -107,22 +119,22 @@ in v2.
 | `agent_message_chunk` | implemented | coalesced (32 chars / 100 ms), one `messageId` per message; system notices for compaction and engine errors |
 | `agent_thought_chunk` | implemented | same coalescing |
 | `tool_call` | implemented | title, kind, status, `rawInput`, diff content, readable-file locations, `_meta.terminal_info` |
-| `tool_call_update` | implemented | streamed arguments, status, result preview, `rawOutput`, `_meta.terminal_output` / `terminal_exit` |
+| `tool_call_update` | implemented | streamed arguments, status, result preview, `rawOutput`, `_meta.terminal_output` / `terminal_exit`. A card with **no** terminal streams what its tool prints while it runs — the latest 50,000 characters, prefixed `[…truncated]` once output was cut, at most one update per 250 ms per call — instead of showing output only when the tool ends |
 | `plan` | implemented | from the engine's `TodoList` display; an emptied list clears it, and an `in_progress` item is closed when the session goes idle; replayed from history |
 | `available_commands_update` | implemented | only commands with no native ACP surface: goal, swarm, tower, compact, status, usage, title, undo, tasks, mcp, init, plus session skills. `/model`, `/effort`, `/plugins`, `/permission`, `/logout`, `/help`, `/plan`, `/yolo`, `/auto` and plugin commands are removed entirely — model/effort and modes live in the config pickers and `session/set_mode`, logout is the ACP `logout` request, help is the client's own; `/add-dir` stays callable but hidden |
-| `current_mode_update` | implemented | `session/set_mode` |
+| `current_mode_update` | implemented | `session/set_mode` and the engine's own status changes (see `session/set_mode`); a mode the client already shows is not repeated |
 | `config_option_update` | implemented | model / thinking / mode changes |
 | `session_info_update` | implemented | generated/fallback/user titles and `updatedAt`; the engine's prompt-derived placeholder is filtered |
 | `usage_update` | implemented | after setup, during a turn (throttled on model steps and tool results), at turn end, after compaction, and on configuration changes; an unchanged snapshot is not repeated |
 | `prompt_suggestions_update` | v1 only | after each turn when the client advertises `session.promptSuggestions` and the engine's `prompt_prediction` experiment is on; the pinned v2 draft's parser does not carry that client capability, so v2 sessions do not announce it (the translator already passes the update through for when the draft moves) |
 | `cursor_update` | implemented | one per user prompt when the client advertises `session.cursors`; live prompts anchor after the previous entity, replayed ones before their message |
-| `notice` | implemented | engine errors/warnings and failed commands when the client advertises `session.notices` (always on v2); a transcript message is the fallback |
+| `notice` | implemented | engine errors/warnings, failed commands and model-retry progress (`turn.step.retrying`: when the next attempt comes, what failed, its status) when the client advertises `session.notices` (always on v2); a transcript message is the fallback |
 | `compaction_update` | implemented | lifecycle updates when the client advertises `session.compaction`; transcript notices otherwise |
 
 ## Beyond the wire
 
 - **Run model** (ADR Decision 2): a prompt settles when its engine turn ends
-  (2.8 runs a prompt as one turn). A command the engine moved to the background
+  (2.9 runs a prompt as one turn). A command the engine moved to the background
   at its timeout keeps running: a v1 client keeps the prompt open until the
   turn that reports the task's result (it derives Generating/Stop from that
   pending prompt), while a v2 client settles at the turn end and gets the
@@ -136,7 +148,9 @@ in v2.
   nothing else — `content` in a `tool_call_update` **replaces** the collection,
   so a text block sent later (streamed arguments, the result) would take the
   terminal off the card and leave the output as prose. Cards without a terminal
-  get the result as fenced text.
+  stream their live output in that slot instead of waiting for the result, and
+  get the final result as fenced text. Live output wins over streamed
+  arguments, for the same reason the terminal does.
 - **Session titles** (`src/title.ts`): a new session shows a zero-token
   fallback at its first prompt (first meaningful line/clause, ≤36 characters),
   then spends exactly one plain-text completion after the first turn ends,
@@ -189,12 +203,21 @@ in v2.
   of `lastPrompt` (`displayTitle`, used for load, restore and list alike).
 - **Projections for activity ACP has no entity for** (`src/activity.ts`):
   goals (`goal:<id>`), subagents (`subagent:<id>`), compaction notices.
-- **Replay rules** (`src/replay.ts`): injected reminders stripped, TodoList
-  restored as a plan, goals restored from `goal_updated` records.
+- **Replay rules** (`src/replay.ts`): only what the user typed is replayed as
+  their message — folded-in reminders, compaction summaries, hook results and
+  retried prompts are left out. A slash skill or plugin command replays as
+  `/name args` (the command the session advertises for that skill) plus any text
+  the user attached, not as the rendered skill body; a shell command run in the
+  TUI replays as `$ command` followed by its output in a code block, instead of
+  the raw `<bash-input>`/`<bash-stdout>` text. A replayed file tool call carries
+  `locations`, resolved against the session's own directory (a path starting
+  with `~` or an attachment URI gets none). TodoList is restored as a plan,
+  goals from `goal_updated` records, and a `turn_ended` record that failed or
+  was cancelled becomes one line that says so.
 
 ## Error mapping
 
-v1 handlers throw the 2.12 SDK's `RequestError`; the pinned v2 app only knows
+v1 handlers throw the 2.12.1 SDK's `RequestError`; the pinned v2 app only knows
 its own class, so the v2 boundary rebuilds the JSON-RPC error from
 `{code, message, data}`. Without that, a failing v2 request (logout,
 providers) surfaced as `-32603 Internal error`.

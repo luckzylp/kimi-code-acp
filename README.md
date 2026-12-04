@@ -17,45 +17,83 @@ functions that already carry eight local patches. See the ADR's alternatives.
 
 The adapter is self-contained in `packages/kimi-code-acp`. `vendor/upstream` is a
 disposable copy of the pinned tag (untracked, rebuilt by
-`node scripts/upstream.mjs`) and is never edited; `npm run verify` starts with
-`scripts/check-boundary.mjs`, which fails if vendor/ becomes tracked, drifts
-from the pinned version, or if adapter sources import into it. Installing into
-Zed replaces the package's compiled entry (`dist/main.mjs`), not its source.
+`node scripts/upstream.mjs`) and is never edited; `npm run check:boundary`
+fails if vendor/ becomes tracked, drifts from the pinned version, or if adapter
+sources import into it. Nothing in the
+upstream tree is edited: the adapter is compiled beside it and shipped on its
+own.
 
 ## Install into Zed
 
-Zed keeps each registry agent's npx install under its data directory
-(`external_agents_dir` in `crates/paths/src/paths.rs`), at
-`external_agents/registry/npx/kimi-code`:
+Zed starts an external agent from a command you configure: **Settings → AI →
+External Agents → Add Agent → Custom**, or the same entry in
+`~/.config/zed/settings.json` (`%APPDATA%\Zed\settings.json` on Windows,
+`~/.zed/settings.json` on macOS unless you use the app bundle):
 
-| Platform | kimi-code install directory |
-| --- | --- |
-| Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/zed/external_agents/registry/npx/kimi-code` |
-| Linux, Zed from Flatpak | `~/.var/app/dev.zed.Zed/data/zed/external_agents/registry/npx/kimi-code` |
-| macOS | `~/Library/Application Support/Zed/external_agents/registry/npx/kimi-code` |
-| Windows | `%LOCALAPPDATA%\Zed\external_agents\registry\npx\kimi-code` |
-
-The sync script picks the directory for the platform it runs on, and on Linux
-also probes the Flatpak location. It builds the adapter and replaces only that
-package's entry bundle:
-
-```sh
-npm run sync:zed                            # build + install + handshake check
-node scripts/install-zed.mjs --skip-build   # reuse the last build
-node scripts/install-zed.mjs --print-target # show the directory it would use
-node scripts/install-zed.mjs --target <dir> # the agent's npx dir, e.g. a WSL path
+```json
+{
+  "agent_servers": {
+    "kimi-code-acp": {
+      "type": "custom",
+      "command": "/home/you/.local/bin/kimi-acp",
+      "args": [],
+      "env": {}
+    }
+  }
+}
 ```
 
-The same commands work in PowerShell; `--target` takes that platform's path,
-for example `"$env:LOCALAPPDATA\Zed\external_agents\registry\npx\kimi-code"`.
-Set `ZED_EXTERNAL_AGENTS` to the `external_agents` directory to move the whole
-root: `/mnt/c/Users/<you>/AppData/Local/Zed/external_agents` when syncing from
-WSL, the data dir behind a custom `--user-data-dir`, or a remote host.
+`command` is the executable itself — the native build below, or `node` with
+the bundled `main.mjs` as its argument:
 
-The original bundle is kept beside it as `dist/main.mjs.upstream`, so reverting
-is one copy — the script prints the exact `cp` or `Copy-Item` command for your
-platform. Zed may re-download the registry package on an agent update; run the
-sync again afterwards.
+```json
+{
+  "agent_servers": {
+    "kimi-code-acp": {
+      "type": "custom",
+      "command": "/usr/bin/node",
+      "args": ["/home/you/src/kimi-code-acp/packages/kimi-code-acp/dist/main.mjs"],
+      "env": {}
+    }
+  }
+}
+```
+
+Nothing else is registered: the agent speaks ACP on stdio and the editor
+launches it, so there is no npx cache to populate and no registry package to
+keep in sync.
+
+### Download the native executable
+
+Every release attaches one standalone executable per platform, built by CI with
+Node's single executable application support — no Node on `PATH` is needed:
+
+| Platform | Asset |
+| --- | --- |
+| Linux x64 | `kimi-acp-linux-x64.zip` |
+| Linux arm64 | `kimi-acp-linux-arm64.zip` |
+| macOS Intel | `kimi-acp-darwin-x64.zip` |
+| macOS Apple silicon | `kimi-acp-darwin-arm64.zip` |
+| Windows x64 | `kimi-acp-win32-x64.zip` |
+| Windows arm64 | `kimi-acp-win32-arm64.zip` |
+
+Each zip ships a `.sha256` beside it. Unzip, make it executable, and point
+`command` at it:
+
+```sh
+unzip kimi-acp-linux-x64.zip -d ~/.local/bin
+chmod +x ~/.local/bin/kimi-acp
+sha256sum -c kimi-acp-linux-x64.zip.sha256   # optional, in the zip's directory
+~/.local/bin/kimi-acp --version
+```
+
+On macOS the executable is ad-hoc signed by the build, not notarized: if
+Gatekeeper refuses it, `xattr -d com.apple.quarantine ~/.local/bin/kimi-acp`
+or allow it once in System Settings → Privacy & Security.
+
+Build it locally with `node scripts/native.mjs` (the result lands in
+`build/native/bin/<platform>/`); CI builds the same thing for the six targets
+in the `native` job.
 
 ## Custom API key
 
@@ -258,7 +296,7 @@ verified end to end.** Present today:
   `/plan`, `/yolo`, `/auto`) are plain text if typed
 - **`terminal_output_delta`**: clients that append chunks get deltas; others get
   `terminal_output`
- - the **run** model: engine 2.8 runs a prompt as one turn (model steps and
+ - the **run** model: engine 2.9 runs a prompt as one turn (model steps and
    tool calls are steps inside it), so a prompt settles when its turn ends, with
    `end_turn` / `cancelled` / `refusal` mapped from the turn's reason. A command
    the turn moved to the background at its timeout keeps running. A **v1**
@@ -270,19 +308,25 @@ verified end to end.** Present today:
    request is adopted as a run, so a prompt sent then is steered and a late
    Stop still has something to cancel. Only a goal run outlives its turns.
    Cancel and close stop the session's background tasks even after their prompt
-   settled.
+   settled. A turn that fails after it started answers that prompt with the
+   reason — `authRequired` for a sign-in problem, otherwise `-32603` carrying
+   the engine's code — instead of looking like a turn the model chose to end.
 - coalesced `agent_message_chunk` / `agent_thought_chunk` streaming with one
   `messageId` per message, through a single ordered outbox
 - **tool cards**: title/kind/status, `rawInput`/`rawOutput`, diff content,
   locations for readable files, streamed argument updates; a command's card is
-  its display terminal (the client renders the output in it), and a card with
-  no terminal gets the result as fenced text so it reads like the command
+  its display terminal (the client renders the output in it), a card with no
+  terminal streams the tool's live output (latest 50,000 characters, at most
+  one update per 250 ms) and then gets the result as fenced text so it reads
+  like the command
 - **shadow terminals**: the engine runs the command; the client creates a
   display terminal from `_meta.terminal_info` and receives
   `_meta.terminal_output` chunks and `_meta.terminal_exit`. No `terminal/*`
   reverse RPC exists, so a dropped client terminal cannot pin a turn
 - **permissions**: `session/request_permission` with approve-once /
-  approve-for-session / reject, mapped onto the engine's approval handler
+  approve-for-session / reject, mapped onto the engine's approval handler; the
+  dialog is shown after the card for the call, and names the whole command, its
+  working directory and the file it touches
 - **elicitation**: AskUserQuestion becomes one `elicitation/create` form for
   all of its questions (titled options, multi-select, a per-question Other
   field) when the client supports forms; without it the question is dismissed
@@ -290,8 +334,13 @@ verified end to end.** Present today:
 - client capability negotiation (`terminal_output`, `terminal_output_delta`,
   `elicitation.form`, `fs.*`), read once at `initialize`
 
-The remaining gap is client-supplied MCP servers (not exposed by the SDK
-today — see the ADR's known limitations).
+**Client-supplied MCP servers** are accepted and connected, but 2.9.0 freezes
+the loop's tool list when a session starts, so a server declared on a live
+session is announced in a reminder rather than added as a top-level tool; a
+model with `dynamically_loaded_tools` loads it with `select_tools`, others can
+only reach it by starting a session that has it from the beginning (which the
+public SDK does not allow us to seed). See
+[`docs/protocol-coverage.md`](docs/protocol-coverage.md).
 
 ## Prerequisites
 
@@ -309,17 +358,19 @@ node scripts/typecheck.mjs  # type-check the adapter inside the upstream workspa
 node scripts/build.mjs      # build dist/main.mjs and copy it back
 node scripts/smoke.mjs      # ACP handshake + session/new against the real engine
 node scripts/e2e.mjs        # turn, stream, cancel, tool card, shadow terminal
-node scripts/pack.mjs       # tarball + install tree, verified by handshake
+node scripts/pack.mjs       # publishable tarball, verified by handshake
+node scripts/native.mjs     # standalone executable for this platform
 ```
 
 Signing in, once the bundle is installed:
 
 ```sh
-node packages/kimi-code-acp/dist/main.mjs login   # device-code flow in this terminal
+kimi-acp login                                    # the native executable in PATH
+node packages/kimi-code-acp/dist/main.mjs login   # or the bundle, under Node
 ```
 
-`npm run verify` runs typecheck, unit tests, build, smoke, e2e and the
-protocol suite in order. The unit suite includes **wire-contract tests**: every
+`npm run verify` runs typecheck, unit tests, build, smoke, e2e, the protocol
+suite and the pack check in order. The unit suite includes **wire-contract tests**: every
 v1 and v2 update the adapter can emit is parsed by the ACP SDK's own zod
 schemas, so a shape drift fails the build instead of a client.
 
@@ -330,7 +381,7 @@ for session, reject, cancel-in-dialog), shadow terminals, declared and
 client-hosted MCP servers, goal control, config options and modes, reload after a rewind, concurrent
 sessions, workspace skills, every
 supported TUI command with normal and failing arguments, and the v2 draft —
-107 cases against a real engine and a fake provider. The expectations come from Zed's client
+119 cases against a real engine and a fake provider. The expectations come from Zed's client
 ([`docs/zed-acp-behavior.md`](docs/zed-acp-behavior.md)), so the suite doubles
 as a record of what the client actually needs.
 
@@ -340,32 +391,24 @@ as a record of what the client actually needs.
 
 ```
 build/moonshot-ai-kimi-code-acp-<version>.tgz  the publishable tarball
-build/npx-cache/npx/kimi-code-acp/                  self-contained install
-  package.json                                 pins @moonshot-ai/kimi-code-acp
-  package-lock.json
-  node_modules/@moonshot-ai/kimi-code-acp/     dist/main.mjs
-  node_modules/.bin/kimi-code-acp                   the shim Zed runs
-build/npx-cache/kimi-code/                     the published CLI's own tree
-  package.json                                 pins @moonshot-ai/kimi-code
-  package-lock.json
-  node_modules/@moonshot-ai/kimi-code/         2.8.1 ships self-contained
-  node_modules/@moonshot-ai/kimi-code/dist/main.mjs   our bundle replaces the CLI's
+build/npm-package/                             the staging directory `npm pack` reads
+build/install-check/                           a throwaway install of that tarball
 ```
 
-Two shapes, one bundle. The first is a normal npm install of this adapter: the
-engine and the SDK are compiled into `dist/main.mjs`, so `node_modules` holds
-only `@moonshot-ai/kimi-code-acp` — nothing to resolve at run time. The second
-is the layout Zed keeps for `@moonshot-ai/kimi-code`'s npx cache: the published
-CLI with our bundle written over its `dist/main.mjs`, so that cache now serves
-ACP instead of the terminal UI. (2.8.1 publishes as a single self-contained
-package; older pins such as 2.7.3 pulled `qrcode`, `ws`, `chokidar` and their
-transitive tree, which is why the cache layout used to hold ~34 entries.)
+The bundle is self-contained: the engine and the SDK are compiled into
+`dist/main.mjs`, so the package has no runtime dependencies and installs as one
+directory under `node_modules/@moonshot-ai/` plus the `.bin` shim. It does not
+carry any part of the official `@moonshot-ai/kimi-code` distribution — packing
+installs the tarball into a scratch project and speaks ACP to the installed
+copy to prove that.
 
-Point Zed at the installed bin (or at `packages/kimi-code-acp/dist/main.mjs`) as a
-custom agent command: `node <absolute path>`.
+`node scripts/native.mjs` turns the same sources into the standalone executable
+described above: one CommonJS bundle, a Node SEA blob, and a copy of the Node
+binary with the blob injected, zipped with its digest under
+`build/native/artifacts/`.
 
 Both protocol versions sit behind that one command on the same
-`@agentclientprotocol/sdk@2.12.0`: v1 uses the **unstable** entry — a superset of
+`@agentclientprotocol/sdk@2.12.1`: v1 uses the **unstable** entry — a superset of
 stable that carries prompt suggestions, providers and session fork — and v2
 uses `experimental/v2/unstable`, the draft surface of the same release. The
 2.12 router negotiates both versions on one connection.
@@ -389,7 +432,8 @@ packages/kimi-code-acp/       the adapter — the only source in this repository
 scripts/upstream.mjs     fetch + install the pinned upstream tag
 scripts/workspace.mjs    copy the adapter into the upstream workspace, collect the bundle
 scripts/toolchain.mjs    resolve the pinned node/pnpm
-scripts/pack.mjs         tarball + npx-cache install tree, verified by handshake
+scripts/pack.mjs         publishable tarball, verified by installing and speaking ACP
+scripts/native.mjs       standalone executable for this platform (Node SEA)
 scripts/smoke.mjs        handshake smoke
 scripts/e2e.mjs          turn, cancel, tool card, shadow terminal end-to-end
 scripts/lib/             ACP stdio client, fake provider, throwaway home

@@ -9,7 +9,7 @@ An independent ACP agent for `@moonshot-ai/kimi-code`, built on the upstream SDK
   - `src/v2.ts` — ACP v2 draft (`@agentclientprotocol/sdk/experimental/v2/unstable`)
   - `src/session.ts` — run model, streaming, outbox, cancel
   - `src/v2-updates.ts` — v1 update vocabulary → v2
-- `scripts/` — build, test, packaging and the external TCK runner
+- `scripts/` — build, test, packaging (npm tarball + native executable) and the external TCK runner
 - `vendor/upstream/` — disposable upstream workspace (refreshed by `node scripts/upstream.mjs`)
 - `docs/protocol-coverage.md` — what the adapter serves on v1 and v2
 - `docs/testing.md` — the three in-repo test layers and their triage rules
@@ -24,9 +24,11 @@ node scripts/build.mjs
 node scripts/smoke.mjs
 node scripts/e2e.mjs          # real agent process per scenario
 node scripts/protocol-suite.mjs [filter]
+node scripts/pack.mjs         # publishable tarball, installed and spoken to
+node scripts/native.mjs       # standalone executable for this platform (Node SEA)
 ```
 
-The adapter depends on **one** ACP SDK: `@agentclientprotocol/sdk@2.12.0` (v1 `unstable`,
+The adapter depends on **one** ACP SDK: `@agentclientprotocol/sdk@2.12.1` (v1 `unstable`,
 v2 `experimental/v2/unstable`). Do not add an npm alias for an older SDK.
 
 ## ACP TCK (external conformance suite)

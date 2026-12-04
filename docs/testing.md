@@ -1,6 +1,6 @@
 # Testing the adapter
 
-Four layers, all reproducible from a clean checkout after `node scripts/upstream.mjs`:
+Five layers, all reproducible from a clean checkout after `node scripts/upstream.mjs`:
 
 | Layer | Command | What it proves |
 |---|---|---|
@@ -8,8 +8,11 @@ Four layers, all reproducible from a clean checkout after `node scripts/upstream
 | end-to-end | `node scripts/e2e.mjs` | one real agent process per scenario: handshake, terminals, permissions, MCP (stdio and ACP transport), steering, config, v2 |
 | protocol suite | `node scripts/protocol-suite.mjs [filter]` | the full ACP surface against a real engine and a fake provider, as Zed and AIR send it |
 | ACP TCK | `npm run tck` | the official external conformance suite for v1 and v2; both must be CONFORMANT |
+| native build | `node scripts/native.mjs` | the standalone executable answers `--version`/`--help`; `KIMI_ACP_BINARY=<exe> node scripts/smoke.mjs` (and `e2e.mjs` on CI's linux-x64) proves the same ACP surface out of the single executable application, including the `mcp-bridge` re-entry |
 
 `npm run verify` runs typecheck → unit → build → smoke → e2e → protocol suite → pack.
+The native build is its own step (it needs no extra tooling, only time): CI runs it on six
+platforms and smokes the executable there.
 The TCK needs `uv` and the TCK checkout, so it runs as its own command and CI job.
 
 ## The protocol suite
@@ -27,7 +30,7 @@ node scripts/protocol-suite.mjs 'v2'
 The cases are grouped in `scripts/protocol-suite.mjs` by area (handshake,
 session lifecycle, prompt, permissions, terminals, MCP, goal, cursors/rewind,
 notices/compaction, AIR extensions, config/modes, commands, v2, transport
-robustness). Current count: **113 cases**.
+robustness). Current count: **119 cases**.
 
 Expected values are derived from the ACP v1/v2 schemas (the emitted payloads
 are parsed with the SDK's zod schemas in the contract tests) and from Zed
