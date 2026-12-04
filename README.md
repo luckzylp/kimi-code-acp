@@ -344,7 +344,7 @@ public SDK does not allow us to seed). See
 
 ## Prerequisites
 
-- **node >= 24.15.0** (the upstream `engines.node`). The scripts pick a suitable
+- **node >= 24.16.0** (the upstream `engines.node`). The scripts pick a suitable
   fnm node automatically when the shell's node is too old.
 - **pnpm 10.33.0** (the upstream `packageManager`). Taken from the corepack
   cache when present, otherwise `pnpm` on PATH.

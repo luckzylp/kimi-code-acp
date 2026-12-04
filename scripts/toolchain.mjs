@@ -22,7 +22,7 @@ function compareVersions(left, right) {
   return 0;
 }
 
-/** `engines.node` lower bound of the upstream workspace, e.g. "24.15.0". */
+/** `engines.node` lower bound of the upstream workspace, e.g. "24.16.0". */
 function enginesFloor(upstreamDir) {
   try {
     const range = JSON.parse(readFileSync(join(upstreamDir, 'package.json'), 'utf8')).engines?.node;

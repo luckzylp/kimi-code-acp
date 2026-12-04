@@ -71,7 +71,7 @@ writeFileSync(
       type: 'module',
       bin: { 'kimi-acp': 'dist/main.mjs' },
       files: ['dist', 'README.md', 'LICENSE'],
-      engines: { node: '>=24.15.0' },
+      engines: { node: '>=24.16.0' },
     },
     null,
     2,
