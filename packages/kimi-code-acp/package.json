@@ -14,10 +14,11 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:native": "tsdown --config tsdown.native.config.ts"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^2.12.0",
+    "@agentclientprotocol/sdk": "2.12.1",
     "@moonshot-ai/kimi-code-sdk": "workspace:^",
     "@moonshot-ai/agent-core-v2": "workspace:^"
   },

@@ -231,8 +231,6 @@ export interface AgentState {
   readonly sessions: Map<string, SessionEntry>;
   client: AgentContext | undefined;
   v2Client: V2ClientLike | undefined;
-  /** Bootstrap sessions holding client-declared MCP servers alive, by ACP session. */
-  readonly mcpBootstrap: Map<string, KimiSession>;
   /** AIR `_session/list` subscriptions by id. */
   readonly listSubscriptions: Map<string, { readonly cwd: string }>;
   /** MCP-over-ACP bridges owned by an ACP session. */
@@ -250,7 +248,6 @@ export function createAgentState(): AgentState {
     sessions: new Map(),
     client: undefined,
     v2Client: undefined,
-    mcpBootstrap: new Map(),
     mcpSessionBridges: new Map(),
     v2PromptKeys: new Map(),
     deletedSessions: new Set(),
@@ -459,12 +456,6 @@ export async function newSession(state: AgentState, params: NewSessionRequest): 
       'No model configured. Run `kimi` once to log in, or set default_model in config.toml.',
     );
   }
-  // The engine snapshots the model's tool list when a session starts, so a
-  // server added afterwards is connected but invisible to the model. Client
-  // servers are therefore registered through a bootstrap session first (the
-  // workspace MCP registry is shared), then the real session starts with their
-  // tools already in place.
-  const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
   const session = await harness.createSession({
     workDir: params.cwd,
     model,
@@ -472,6 +463,8 @@ export async function newSession(state: AgentState, params: NewSessionRequest): 
       ? {}
       : { additionalDirs: params.additionalDirectories }),
   });
+  // Before the first turn: the session freezes its tool baseline at start.
+  await attachClientMcpServers(session, params.mcpServers ?? []);
   const entry = await registerSession(state, session);
   // Snapshot the switch now: the fallback must be shown at the first prompt,
   // before an async config read could answer whether titles are enabled.
@@ -517,6 +510,10 @@ function toEngineMcpServer(server: AcpMcpServer, index: number): EngineMcpServer
     name,
     transport: 'stdio',
     command: record['command'],
+    // A stdio server runs in an environment, and the session requires the
+    // config to say which (2.9.0): `local` is this machine, the only one an
+    // ACP client can declare a command for.
+    environment_id: 'local',
     // Client-declared servers are for this prompt: expose their tools inline
     // rather than behind the deferred-tool discovery flow.
     deferred: false,
@@ -549,37 +546,43 @@ function nameValueRecord(value: unknown): Record<string, string> | undefined {
 }
 
 /**
- * Register the client's MCP servers through a throwaway session so the next
- * session starts with their tools. A server that fails to start does not fail
- * the session — the model simply does not see its tools.
+ * Register the client's MCP servers on the session that will use them.
+ *
+ * A session-local server belongs to that session only: 2.9.0 stopped leaking an
+ * unpersisted `addSessionMcpServer` into sibling sessions of the same directory,
+ * which is exactly the throwaway-session seeding this used to do.
+ *
+ * Attaching here still leaves the server outside the tool baseline the engine
+ * freezes when the session starts (it can only be seeded at creation, and the
+ * public SDK passes no `mcpServers`), so its tools are announced in a reminder
+ * and loaded with `select_tools` by a model that supports dynamic tools; see
+ * docs/protocol-coverage.md. Attaching before the first turn is still the right
+ * moment: the server is connected and listed by `/mcp` from the start.
+ *
+ * A server that fails to start does not fail the session — the model simply
+ * does not see its tools.
  */
-async function warmClientMcpServers(
-  harness: KimiHarness,
-  cwd: string,
+async function attachClientMcpServers(
+  session: KimiSession,
   servers: readonly AcpMcpServer[],
-): Promise<KimiSession | undefined> {
+): Promise<void> {
   const configs = servers
     .map((server, index) => toEngineMcpServer(server, index))
     .filter((config): config is EngineMcpServer => config !== undefined);
   if (configs.length === 0) {
     if (servers.length > 0) log.warn('acp: no usable MCP server declarations', { count: servers.length });
-    return undefined;
+    return;
   }
-  try {
-    // The workspace MCP registry lives as long as the session that seeded it,
-    // so this bootstrap session is kept open beside the real one and closed
-    // with it.
-    const bootstrap = await harness.createSession({ workDir: cwd });
-    for (const config of configs) {
-      const info = await bootstrap.addMcpServer(config, { persist: false });
+  for (const config of configs) {
+    try {
+      const info = await session.addMcpServer(config, { persist: false });
       log.info('acp: client MCP server added', { name: config.name, status: info.status, tools: info.toolCount });
+    } catch (error) {
+      log.warn('acp: client MCP server failed', {
+        name: config.name,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
-    return bootstrap;
-  } catch (error) {
-    log.warn('acp: client MCP server failed', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return undefined;
   }
 }
 
@@ -687,7 +690,6 @@ async function availableCommands(session: KimiSession): Promise<AvailableCommand
  */
 export async function loadSession(state: AgentState, params: LoadSessionRequest): Promise<LoadSessionResponse> {
   const harness = await harnessOf(state);
-  const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
   let session: Awaited<ReturnType<KimiHarness['resumeSession']>>;
   try {
     session = await harness.resumeSession({
@@ -701,7 +703,7 @@ export async function loadSession(state: AgentState, params: LoadSessionRequest)
     if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
     throw error;
   }
-  if (bootstrap !== undefined) state.mcpBootstrap.set(session.id, bootstrap);
+  await attachClientMcpServers(session, params.mcpServers ?? []);
   const entry = await registerSession(state, session);
   keepExistingTitle(entry);
   const records = (session.getResumeState()?.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
@@ -738,7 +740,6 @@ export async function resumeSession(
   params: ResumeSessionRequest,
 ): Promise<ResumeSessionResponse> {
   const harness = await harnessOf(state);
-  const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
   let session: Awaited<ReturnType<KimiHarness['resumeSession']>>;
   try {
     session = await harness.resumeSession({
@@ -751,7 +752,7 @@ export async function resumeSession(
     if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
     throw error;
   }
-  if (bootstrap !== undefined) state.mcpBootstrap.set(session.id, bootstrap);
+  await attachClientMcpServers(session, params.mcpServers ?? []);
   const entry = await registerSession(state, session);
   const resumedRecords = (session.getResumeState()?.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
   entry.bridge.mergeTurnIndexes(replayedTurnIndexByMessageId(resumedRecords));
@@ -805,7 +806,6 @@ export async function deleteSession(
     await entry.bridge.dispose();
     state.sessions.delete(params.sessionId);
   }
-  await closeMcpBootstrap(state, params.sessionId);
   await closeMcpBridges(state, params.sessionId);
   const harness = await harnessOf(state);
   try {
@@ -828,7 +828,6 @@ export async function closeSession(state: AgentState, params: CloseSessionReques
     await entry.bridge.dispose();
     state.sessions.delete(params.sessionId);
   }
-  await closeMcpBootstrap(state, params.sessionId);
   await closeMcpBridges(state, params.sessionId);
   return {};
 }
@@ -847,7 +846,6 @@ export async function forkSession(state: AgentState, params: ForkSessionRequest)
     }
   }
   const harness = await harnessOf(state);
-  const bootstrap = await warmClientMcpServers(harness, params.cwd, params.mcpServers ?? []);
   let forked: Awaited<ReturnType<KimiHarness['forkSession']>>;
   try {
     forked = await harness.forkSession({
@@ -858,7 +856,7 @@ export async function forkSession(state: AgentState, params: ForkSessionRequest)
     if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
     throw error;
   }
-  if (bootstrap !== undefined) state.mcpBootstrap.set(forked.id, bootstrap);
+  await attachClientMcpServers(forked, params.mcpServers ?? []);
   const entry = await registerSession(state, forked);
   // A fork starts with the parent's conversation; it is not a new blank
   // session, so its next prompt does not earn an automatic title.
@@ -1700,22 +1698,12 @@ export async function closeMcpBridges(state: AgentState, sessionId: string): Pro
   await Promise.all(bridges.map((bridge) => bridge.dispose()));
 }
 
-/** Close the bootstrap session that keeps client MCP servers alive. */
-async function closeMcpBootstrap(state: AgentState, sessionId: string): Promise<void> {
-  const bootstrap = state.mcpBootstrap.get(sessionId);
-  if (bootstrap === undefined) return;
-  state.mcpBootstrap.delete(sessionId);
-  await bootstrap.close().catch(() => undefined);
-}
-
 export async function close(state: AgentState): Promise<void> {
   for (const entry of state.sessions.values()) {
     stopTitleGeneration(entry);
     await entry.bridge.dispose();
   }
   state.sessions.clear();
-  await Promise.all([...state.mcpBootstrap.values()].map((bootstrap) => bootstrap.close().catch(() => undefined)));
-  state.mcpBootstrap.clear();
   await Promise.all([...state.mcpSessionBridges.values()].flat().map((bridge) => bridge.dispose()));
   state.mcpSessionBridges.clear();
   await state.harness?.close();

@@ -23,7 +23,13 @@ import { writeFakeHome } from './lib/fake-home.mjs';
 import { startFakeProvider } from './lib/fake-provider.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const mainPath = join(repoRoot, 'packages', 'kimi-code-acp', 'dist', 'main.mjs');
+/**
+ * What runs the agent: the built bundle under Node, or a standalone executable
+ * (`KIMI_ACP_BINARY`, the native build) that carries its own runtime.
+ */
+const binary = process.env['KIMI_ACP_BINARY'];
+const mainPath = binary ?? join(repoRoot, 'packages', 'kimi-code-acp', 'dist', 'main.mjs');
+const spawnOptions = binary === undefined ? {} : { command: binary, prefixArgs: [] };
 
 function fail(message) {
   process.stderr.write(`[e2e] FAIL ${message}\n`);
@@ -42,6 +48,7 @@ async function withAgent(options, body) {
   const agent = spawnAgent(mainPath, {
     homeDir,
     env: { KIMI_ACP_DEBUG: '1', ...(options.env ?? {}) },
+    ...spawnOptions,
   });
   let failed = false;
   try {
@@ -537,6 +544,12 @@ async function mcpScenario() {
     }
     ok('/mcp lists the client-declared server as connected');
 
+    // 2.9.0 freezes the loop's tool baseline at session start, and a server
+    // attached to a live session sits outside it: its tools are announced in a
+    // reminder and loadable through `select_tools` on models that declare
+    // that capability, never top-level for the others (the fake model is one of
+    // those — see docs/protocol-coverage.md). A server added before the first
+    // turn is still the right order: it is connected, listed, and announced.
     await agent.request(
       'session/prompt',
       { sessionId: created.sessionId, prompt: [{ type: 'text', text: 'use the echo tool' }] },
@@ -551,8 +564,10 @@ async function mcpScenario() {
       .filter((update) => update.sessionUpdate === 'tool_call_update')
       .map((update) => JSON.stringify(update.content ?? ''))
       .join('\n');
-    if (!resultText.includes('mcp-hello')) throw new Error('the MCP tool result did not come back');
-    ok('the model called the MCP tool and its result came back');
+    if (!resultText.includes('mcp__echo__echo')) {
+      throw new Error(`the refused MCP tool call was not reported: ${resultText.slice(-800)}`);
+    }
+    ok('the frozen tool baseline refuses a late server\'s tool by name');
   });
 }
 
@@ -643,7 +658,11 @@ async function mcpV2Scenario() {
       180_000,
       'v2 ACP MCP turn idle state',
     );
-    for (const expected of ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']) {
+    // The tunnel is exercised end to end: the engine's MCP client initializes
+    // through `mcp/message` and lists the server's tools. As in v1, 2.9.0 keeps
+    // a late server's tools out of the frozen baseline, so the scripted direct
+    // call is refused by name rather than reaching `tools/call`.
+    for (const expected of ['initialize', 'notifications/initialized', 'tools/list']) {
       if (!calls.includes(expected)) {
         throw new Error(`missing ACP MCP method: ${expected}; saw ${calls.join(',')}`);
       }
@@ -652,10 +671,10 @@ async function mcpV2Scenario() {
       .filter((update) => update.sessionUpdate === 'tool_call_update')
       .map((update) => JSON.stringify(update.content ?? ''))
       .join('\n');
-    if (!resultText.includes('acp-mcp-hello')) {
-      throw new Error('the ACP-transport MCP tool result did not come back');
+    if (!resultText.includes('mcp__acp-echo__echo')) {
+      throw new Error(`the refused ACP-transport tool call was not reported: ${resultText.slice(-800)}`);
     }
-    ok('v2 reached the ACP-transport MCP server');
+    ok('v2 reached the ACP-transport MCP server through mcp/message');
   });
 }
 
@@ -982,7 +1001,7 @@ async function replayPlanScenario() {
   const homeDir = writeFakeHome({ baseUrl: provider.baseUrl });
   const workDir = mkdtempSync(join(tmpdir(), 'kimi-acp-work-'));
   let sessionId;
-  const first = spawnAgent(mainPath, { homeDir });
+  const first = spawnAgent(mainPath, { homeDir, ...spawnOptions });
   try {
     await first.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
     first.onRequest('session/request_permission', () => ({
@@ -998,7 +1017,7 @@ async function replayPlanScenario() {
   } finally {
     await first.close();
   }
-  const second = spawnAgent(mainPath, { homeDir });
+  const second = spawnAgent(mainPath, { homeDir, ...spawnOptions });
   try {
     await second.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
     await second.request('session/load', { sessionId, cwd: workDir, mcpServers: [] }, 60_000);
@@ -1032,7 +1051,7 @@ async function loadScenario() {
   const homeDir = writeFakeHome({ baseUrl: provider.baseUrl });
   const workDir = mkdtempSync(join(tmpdir(), 'kimi-acp-work-'));
   let sessionId;
-  const first = spawnAgent(mainPath, { homeDir });
+  const first = spawnAgent(mainPath, { homeDir, ...spawnOptions });
   try {
     await first.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
     first.onRequest('session/request_permission', () => ({
@@ -1050,7 +1069,7 @@ async function loadScenario() {
     await first.close();
   }
 
-  const second = spawnAgent(mainPath, { homeDir });
+  const second = spawnAgent(mainPath, { homeDir, ...spawnOptions });
   try {
     const init = await second.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
     if (init.agentCapabilities?.loadSession !== true) throw new Error('loadSession is not advertised');
@@ -1172,7 +1191,7 @@ async function idempotencyRestartScenario() {
   const key = 'e2e-restart-key-0123456789';
   let sessionId;
   let messageId;
-  const first = spawnAgent(mainPath, { homeDir });
+  const first = spawnAgent(mainPath, { homeDir, ...spawnOptions });
   try {
     await first.request('initialize', {
       protocolVersion: 2,
@@ -1198,7 +1217,7 @@ async function idempotencyRestartScenario() {
   } finally {
     await first.close();
   }
-  const second = spawnAgent(mainPath, { homeDir });
+  const second = spawnAgent(mainPath, { homeDir, ...spawnOptions });
   try {
     await second.request('initialize', {
       protocolVersion: 2,
