@@ -44,6 +44,8 @@ import { GOAL_METHOD, parseGoalRequest } from './goal-extension';
 import { parseRewindRequest, REWIND_METHOD } from './rewind';
 import { readV2Capabilities, type ClientCapabilities } from './capabilities';
 import { log } from './log';
+import { isSea } from 'node:sea';
+
 import { McpBridge } from './mcp-bridge';
 import { listProviders } from './providers';
 import { parseSteerRequest, STEER_METHOD } from './steering';
@@ -51,6 +53,19 @@ import { stateUpdate, toV2ConfigOptions } from './v2-updates';
 import { AGENT_NAME, VERSION } from './version';
 
 const V2_PROTOCOL_VERSION = 2;
+
+/**
+ * The argv that re-enters this agent as the MCP proxy.
+ *
+ * A single executable application carries the script inside the binary, so
+ * `process.argv[1]` is the binary itself and must not be passed again; the
+ * bundled `.mjs` needs its own path before the subcommand.
+ */
+function bridgeArgs(socketPath: string): string[] {
+  const self = process.argv[1];
+  if (isSea() || self === undefined || self === process.execPath) return ['mcp-bridge', socketPath];
+  return [self, 'mcp-bridge', socketPath];
+}
 
 /** Per-connection state for ACP-transport (type: "acp") MCP servers. */
 interface AcpMcpRuntime {
@@ -320,10 +335,11 @@ async function prepareAcpMcpServers(
             });
         },
       });
+      const socketPath = await bridge.listen();
       synthetic.push({
         name: record['name'],
         command: process.execPath,
-        args: [process.argv[1] ?? '', 'mcp-bridge', await bridge.listen()],
+        args: [...bridgeArgs(socketPath)],
         env: [],
       });
       bridges.push(bridge);

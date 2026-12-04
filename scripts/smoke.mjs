@@ -3,6 +3,7 @@
  * M0 acceptance smoke: spawn the built bundle and speak ACP to it.
  *
  *   node scripts/smoke.mjs
+ *   KIMI_ACP_BINARY=/path/to/kimi-acp node scripts/smoke.mjs   # standalone build
  *
  * Checks, in order:
  *   1. the bundle runs (`--version`)
@@ -23,7 +24,14 @@ import { spawnAgent } from './lib/acp-client.mjs';
 import { writeFakeHome } from './lib/fake-home.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const mainPath = join(repoRoot, 'packages', 'kimi-code-acp', 'dist', 'main.mjs');
+/** A standalone executable passes no script path and runs itself. */
+const binary = process.env['KIMI_ACP_BINARY'];
+const mainPath = binary ?? join(repoRoot, 'packages', 'kimi-code-acp', 'dist', 'main.mjs');
+const spawnOptions = binary === undefined ? {} : { command: binary, prefixArgs: [] };
+const execVersion = () =>
+  binary === undefined ? [process.execPath, [mainPath, '--version']] : [binary, ['--version']];
+const execHelp = () =>
+  binary === undefined ? [process.execPath, [mainPath, '--help']] : [binary, ['--help']];
 
 function fail(message) {
   process.stderr.write(`[smoke] FAIL ${message}\n`);
@@ -36,7 +44,7 @@ function ok(message) {
 
 async function checkVersion() {
   const output = await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, [mainPath, '--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(...execVersion(), { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     child.stdout.on('data', (chunk) => {
       stdout += chunk;
@@ -50,7 +58,7 @@ async function checkVersion() {
   ok(`--version → ${output}`);
 
   const help = await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, [mainPath, '--help'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(...execHelp(), { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     child.stdout.on('data', (chunk) => {
       stdout += chunk;
@@ -65,7 +73,7 @@ async function checkVersion() {
 async function checkHandshake() {
   const homeDir = writeFakeHome();
   const workDir = mkdtempSync(join(tmpdir(), 'kimi-acp-work-'));
-  const agent = spawnAgent(mainPath, { homeDir, env: { KIMI_ACP_DEBUG: '1' } });
+  const agent = spawnAgent(mainPath, { homeDir, env: { KIMI_ACP_DEBUG: '1' }, ...spawnOptions });
   try {
     const init = await agent.request('initialize', {
       protocolVersion: 1,

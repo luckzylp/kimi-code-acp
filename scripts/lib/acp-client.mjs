@@ -130,9 +130,15 @@ export class AcpChild {
   }
 }
 
-/** Spawn the built bundle as an ACP agent. */
-export function spawnAgent(mainPath, { homeDir, env = {} } = {}) {
-  const child = spawn(process.execPath, [mainPath], {
+/**
+ * Spawn an ACP agent.
+ *
+ * `command` plus `prefixArgs` select what runs: the built bundle under Node
+ * (the default) or a standalone executable that carries its own runtime and
+ * takes no script path.
+ */
+export function spawnAgent(mainPath, { homeDir, env = {}, command, prefixArgs = [] } = {}) {
+  const child = spawn(command ?? process.execPath, [...prefixArgs, mainPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, ...(homeDir === undefined ? {} : { KIMI_CODE_HOME: homeDir }), ...env },
   });
