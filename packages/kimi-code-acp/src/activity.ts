@@ -273,3 +273,35 @@ export function notice(sessionId: string, text: string): SessionNotification {
     },
   };
 }
+
+/** The longest retry subtitle kept; the engine's error text can be a paragraph. */
+const RETRY_DESCRIPTION_MAX_CHARS = 240;
+
+/** One progress event from a model request the engine is retrying. */
+export interface RetryProgressLike {
+  readonly delayMs: number;
+  readonly errorName: string;
+  readonly errorMessage: string;
+  readonly statusCode?: number;
+}
+
+/**
+ * The subtitle of a model-retry notice (#5417): when the next attempt comes,
+ * what failed and with which status. A provider error message can run to
+ * paragraphs — a notice renders one line, so the tail is cut.
+ */
+export function retryDescription(event: RetryProgressLike): string {
+  const wait = event.delayMs <= 0 ? 'immediately' : `in ${String(Math.ceil(event.delayMs / 1000))}s`;
+  const message = event.errorMessage.replaceAll(/\s+/g, ' ').trim();
+  const detail = [
+    wait,
+    event.errorName,
+    event.statusCode === undefined ? undefined : String(event.statusCode),
+    message,
+  ]
+    .filter((part): part is string => part !== undefined && part.length > 0)
+    .join(' · ');
+  return detail.length > RETRY_DESCRIPTION_MAX_CHARS
+    ? `${detail.slice(0, RETRY_DESCRIPTION_MAX_CHARS - 1)}…`
+    : detail;
+}

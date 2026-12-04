@@ -653,6 +653,10 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
   };
   entry = created;
   state.sessions.set(session.id, created);
+  // The mode a client already sees (from the load response) is not re-announced
+  // when the engine's next status change merely agrees with it.
+  const status = await session.getStatus().catch(() => undefined);
+  if (status !== undefined) bridge.primeMode(modeOf(status));
   return created;
 }
 
@@ -715,7 +719,7 @@ export async function loadSession(state: AgentState, params: LoadSessionRequest)
     const restored = firstUserText(records);
     if (restored !== undefined) entry.firstUserText = preprocessPrompt(restored);
   }
-  for (const notification of projectReplay(params.sessionId, records)) {
+  for (const notification of projectReplay(params.sessionId, records, { cwd: session.workDir })) {
     await entry.bridge.post(notification);
   }
   // Replayed user messages are rewindable too.
@@ -889,10 +893,7 @@ async function applyModeAndUpdate(
   modeId: 'default' | 'plan' | 'auto' | 'yolo',
 ): Promise<void> {
   await applyMode(entry.session, modeId);
-  await entry.bridge.post({
-    sessionId: entry.session.id,
-    update: { sessionUpdate: 'current_mode_update', currentModeId: modeId },
-  });
+  await entry.bridge.publishMode(modeId);
   const { configOptions } = await surface(state, entry.session);
   await entry.bridge.post({
     sessionId: entry.session.id,
@@ -922,10 +923,7 @@ export async function setConfigOption(
   } else if (configId === 'mode') {
     if (!isAcpModeId(value)) throw RequestError.invalidParams(undefined, `unknown mode: ${value}`);
     await applyMode(entry.session, value);
-    await entry.bridge.post({
-      sessionId: params.sessionId,
-      update: { sessionUpdate: 'current_mode_update', currentModeId: value },
-    });
+    await entry.bridge.publishMode(value);
   } else {
     throw RequestError.invalidParams(undefined, `unknown config option: ${configId}`);
   }
@@ -1218,6 +1216,10 @@ function wireApprovals(state: AgentState, bridge: SessionBridge, session: KimiSe
       stopWaitingOnCancel: true,
     };
     try {
+      // The request must not reach the editor before the card that shows the
+      // call it is about (#5547): the outbox is ordered, so draining it first
+      // puts the `tool_call` update ahead of the prompt.
+      await bridge.flush();
       const response =
         client !== undefined
           ? await client.request<RequestPermissionResponse, RequestPermissionRequest>(
@@ -1303,6 +1305,9 @@ function wireQuestions(state: AgentState, bridge: SessionBridge, session: KimiSe
       stopWaitingOnCancel: true,
     };
     try {
+      // A question is about a tool call too: show the call before asking about
+      // it, for the same reason as a permission prompt (#5547).
+      await bridge.flush();
       const params = questionFormRequest(bridge.sessionId, toolCallId, questions);
       const response =
         client !== undefined
@@ -1463,6 +1468,11 @@ export async function prompt(
     }
     return { stopReason };
   } catch (error) {
+    // The run already answered with the protocol error that fits it — a
+    // failed turn's `-32603` with the engine's code, or `authRequired` — so it
+    // is forwarded as is; wrapping it here turned every failure into
+    // `invalidParams` and hid the reason (#5357).
+    if (error instanceof RequestError) throw error;
     throw RequestError.invalidRequest(undefined, error instanceof Error ? error.message : String(error));
   } finally {
     signal.removeEventListener('abort', onAbort);

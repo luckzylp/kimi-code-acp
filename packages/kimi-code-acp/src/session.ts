@@ -1,7 +1,7 @@
 /**
  * One ACP session bound to one engine session (ADR 0001, Decisions 2 and 4).
  *
- * The unit of work is a **run**: one `session/prompt`. Engine 2.8 runs a prompt
+ * The unit of work is a **run**: one `session/prompt`. Engine 2.9 runs a prompt
  * as one turn (model steps and tool calls are steps inside it), so the run ends
  * when that turn ends; only a goal run outlives its turns. A command the turn
  * moved to the background keeps running and reports later in a turn of its
@@ -35,6 +35,7 @@ import {
   goalCleared,
   notice,
   planNotification,
+  retryDescription,
   type TodoLike,
   subagentAnnouncement,
   subagentCard,
@@ -44,29 +45,14 @@ import {
   type SubagentSpawnedLike,
 } from './activity';
 import { TextCoalescer } from './coalesce';
+import { modeOf, type AcpModeId } from './config-options';
 import { describeEngineTurn } from './engine-turn';
 import { log } from './log';
 import { Outbox } from './outbox';
 import { airMeta } from './air-extension';
 import { cursorUpdate, liveCursorUpdate, messageIdOfCursor, type CursorEntity } from './rewind';
 import { acpToolCallId, ToolCalls } from './tool-calls';
-
-/** The ACP stop reason for an engine turn end (mirrors the upstream mapping). */
-function turnStopReason(
-  reason: 'completed' | 'cancelled' | 'failed' | 'blocked',
-  error: { readonly code?: string } | undefined,
-): StopReason {
-  switch (reason) {
-    case 'completed':
-      return 'end_turn';
-    case 'cancelled':
-      return 'cancelled';
-    case 'failed':
-      return error?.code === 'provider.filtered' ? 'refusal' : 'end_turn';
-    case 'blocked':
-      return 'refusal';
-  }
-}
+import { answerForTurnEnd, type TurnAnswer, type TurnEndError } from './turn-end';
 
 interface Run {
   readonly resolve: (reason: StopReason) => void;
@@ -76,6 +62,12 @@ interface Run {
   promptId?: string;
   /** Settled by a cancel that had no turn to end: its turn may still come. */
   cancelled?: boolean;
+  /**
+   * A Stop the user pressed while this run owned a live turn. The engine tears
+   * the request down and can report that teardown as `failed`; the answer must
+   * still read as `cancelled`, not as an error the user did not cause (#5357).
+   */
+  cancelRequested?: boolean;
   /** A goal run: its turns end, the goal keeps going, so the run outlives them. */
   goal?: boolean;
   /** Report the first completed turn's assistant text, once, for titling. */
@@ -94,13 +86,13 @@ interface Run {
 /** A goal run between its turns: it settles when the goal stops. */
 interface GoalHold {
   readonly run: Run;
-  readonly reason: StopReason;
+  readonly answer: TurnAnswer;
 }
 
 /** A v1 run waiting for the turn that reports a background task's result. */
 interface TaskHold {
   readonly run: Run;
-  readonly reason: StopReason;
+  readonly answer: TurnAnswer;
 }
 
 /**
@@ -225,6 +217,8 @@ export class SessionBridge {
   private readonly outbox: Outbox;
   private readonly assistant: TextCoalescer;
   private readonly thought: TextCoalescer;
+  /** The mode the client last showed, so only a real move is published. */
+  private publishedMode: AcpModeId | undefined;
   private readonly toolCalls: ToolCalls;
   private readonly unsubscribe: () => void;
   private run: Run | undefined;
@@ -442,7 +436,7 @@ export class SessionBridge {
       this.deferred = undefined;
       this.cancelDeferredTimer();
     }
-    this.settle(hold.run, hold.reason);
+    this.settleAnswer(hold.run, hold.answer);
   }
 
   /**
@@ -613,6 +607,41 @@ export class SessionBridge {
   /** The card for a tool call awaiting approval, when it is one we already streamed. */
   pendingCall(toolCallId: string | undefined): ToolCallUpdate | undefined {
     return toolCallId === undefined ? undefined : this.toolCalls.pendingCall(toolCallId);
+  }
+
+  /**
+   * The mode the client last saw for this session. A status change announces
+   * itself only when it differs, so a session opened with Plan already on does
+   * not push a redundant update (#5404).
+   */
+  primeMode(modeId: AcpModeId): void {
+    this.publishedMode = modeId;
+  }
+
+  /** Tell the client its mode picker moved. */
+  async publishMode(modeId: AcpModeId): Promise<void> {
+    if (this.publishedMode === modeId) return;
+    this.publishedMode = modeId;
+    await this.post({
+      sessionId: this.options.sessionId,
+      update: { sessionUpdate: 'current_mode_update', currentModeId: modeId },
+    });
+  }
+
+  /**
+   * Plan mode is not only set by `session/set_mode`: the engine enters and
+   * leaves it on its own — the user approves a reviewed plan, a restored
+   * session comes back in Plan, a slash command changes the permission mode.
+   * The picker follows the engine, not just our own writes (#5404).
+   */
+  private async syncMode(status?: { readonly planMode?: boolean; readonly permission?: string }): Promise<void> {
+    if (typeof status?.planMode === 'boolean' && typeof status.permission === 'string') {
+      await this.publishMode(modeOf({ planMode: status.planMode, permission: status.permission }));
+      return;
+    }
+    const read = await this.options.session.getStatus().catch(() => undefined);
+    if (read === undefined) return;
+    await this.publishMode(modeOf(read));
   }
 
   /**
@@ -815,6 +844,8 @@ export class SessionBridge {
    */
   cancel(): void {
     this.notifyCancel();
+    const stopping = this.run;
+    if (stopping !== undefined && !stopping.settled) stopping.cancelRequested = true;
     // A goal keeps relaunching continuations: cancel means stop it, not just
     // its current turn (ADR 0001, Decision 2, rule 7).
     if (this.run?.goal === true && !this.run.settled) {
@@ -837,10 +868,10 @@ export class SessionBridge {
     const deferred = this.deferred;
     this.deferred = undefined;
     this.cancelDeferredTimer();
-    if (deferred !== undefined && !deferred.run.settled) this.settle(deferred.run, 'cancelled');
+    if (deferred !== undefined && !deferred.run.settled) this.settleAnswer(deferred.run, { stopReason: 'cancelled' });
     const goalHold = this.goalHold;
     this.goalHold = undefined;
-    if (goalHold !== undefined && !goalHold.run.settled) this.settle(goalHold.run, 'cancelled');
+    if (goalHold !== undefined && !goalHold.run.settled) this.settleAnswer(goalHold.run, { stopReason: 'cancelled' });
     // A cancel every live turn answers itself (`turn.ended` cancelled). A run
     // with no turn behind it has no such event: one waiting for the steered
     // turn the engine just cancelled, or a prompt still being submitted. Left
@@ -1098,9 +1129,45 @@ export class SessionBridge {
         this.scheduleUsage();
         return;
       }
+      case 'agent.status.updated': {
+        // Plan and permission mode can move without a `session/set_mode`; the
+        // picker follows the engine (#5404). Only a status carrying mode data
+        // is worth a status read.
+        const status = event as unknown as { readonly planMode?: unknown; readonly permission?: unknown };
+        if (typeof status.planMode !== 'boolean' && typeof status.permission !== 'string') return;
+        void this.syncMode({
+          ...(typeof status.planMode === 'boolean' ? { planMode: status.planMode } : {}),
+          ...(typeof status.permission === 'string' ? { permission: status.permission } : {}),
+        });
+        return;
+      }
       case 'turn.step.completed': {
         // A model step just grew the context; refresh at most every 250 ms.
         this.scheduleUsage();
+        return;
+      }
+      case 'turn.step.retrying': {
+        // The engine backs off and retries a failed model request (#5417).
+        // Without a word about it the editor shows a turn that does nothing
+        // for however long the backoff lasts; a notice says when the next
+        // attempt comes and what failed.
+        const run = this.run;
+        if (run === undefined || run.settled) return;
+        if (this.activeTurnId !== undefined && event.turnId !== this.activeTurnId) return;
+        void this.notify(
+          'warning',
+          `Model request failed; retrying (attempt ${String(event.nextAttempt)})`,
+          retryDescription(event),
+        );
+        return;
+      }
+      case 'turn.step.stream_reset': {
+        // The engine retries a dropped model response and starts the text
+        // over. ACP can only append to a message, so what a client already
+        // has cannot be taken back; what is still buffered is dropped, so the
+        // retried answer does not continue a fragment of the abandoned one.
+        this.assistant.reset();
+        this.thought.reset();
         return;
       }
       case 'turn.ended': {
@@ -1115,11 +1182,19 @@ export class SessionBridge {
         void this.emitUsage({ force: true });
         this.messageId = undefined;
         const run = this.run;
+        const answer = answerForTurnEnd(
+          event.reason,
+          event.error as TurnEndError | undefined,
+          run?.cancelRequested === true || run?.cancelled === true,
+        );
         // The ended turn belonged to an adopted engine turn: the adopted run
         // ends with it, and a waiting steered prompt may now lead the next turn.
         if (run !== undefined && !run.settled && run.adopted === true) {
           this.turnAssistantText = '';
-          this.settle(run, turnStopReason(event.reason, event.error));
+          // Nobody waits on an adopted run, so a failure has no request to
+          // answer: it ends the generating state the turn was streaming into,
+          // and the engine's own `error` event carries the reason.
+          this.settleAnswer(run, 'stopReason' in answer ? answer : { stopReason: 'end_turn' });
           this.promoteQueued();
           return;
         }
@@ -1148,12 +1223,12 @@ export class SessionBridge {
             });
           }
         }
-        const reason = turnStopReason(event.reason, event.error);
+        const cancelled = 'stopReason' in answer && answer.stopReason === 'cancelled';
         if (run !== undefined && !run.settled && run.adopted !== true) {
           // A goal's continuation turns end one after another; the run they
           // belong to waits for the goal itself (a cancel still settles it).
-          if (run.goal === true && reason !== 'cancelled') {
-            this.goalHold = { run, reason };
+          if (run.goal === true && !cancelled) {
+            this.goalHold = { run, answer };
             this.turnAssistantText = '';
             return;
           }
@@ -1163,11 +1238,11 @@ export class SessionBridge {
           // unowned turn to explain.
           if (
             this.options.holdForTaskResults === true &&
-            reason !== 'cancelled' &&
+            !cancelled &&
             this.sessionWorkActive() &&
             !this.hasQueuedRun()
           ) {
-            this.deferred = { run, reason };
+            this.deferred = { run, answer };
             this.turnAssistantText = '';
             log.info('acp: run waits for background work', {
               sessionId: this.sessionId,
@@ -1191,11 +1266,12 @@ export class SessionBridge {
           this.promoteQueued();
           return;
         }
-        // Engine 2.8 runs a prompt as one turn (model steps and tool calls are
+        // Engine 2.9 runs a prompt as one turn (model steps and tool calls are
         // steps inside it), so the turn's end is the run's end — the same
         // settlement the upstream ACP server uses, unless a v1 hold above
-        // keeps it open for the task's result turn.
-        this.settle(run, reason);
+        // keeps it open for the task's result turn. A failed turn answers with
+        // the engine's error, not a silent `end_turn` (#5357).
+        this.settleAnswer(run, answer);
         // The engine runs a steered message as the turn after this one.
         this.promoteQueued();
         return;
@@ -1242,17 +1318,21 @@ export class SessionBridge {
         // over, so a later steer must not see it as still running.
         this.turnActive = false;
         this.activeTurnId = undefined;
-        const reason = turnStopReason(event.reason ?? 'completed', undefined);
+        const answer = answerForTurnEnd(event.reason ?? 'completed', undefined, run.cancelled === true);
         // A v1 run already deferred to a background task's result turn is not
         // answered by the prompt's own completion event; that event arrives
         // right after turn.ended.
         if (this.deferred?.run === run) return;
-        if (this.options.holdForTaskResults === true && reason !== 'cancelled' && this.sessionWorkActive()) {
-          this.deferred = { run, reason };
+        if (
+          this.options.holdForTaskResults === true &&
+          !('stopReason' in answer && answer.stopReason === 'cancelled') &&
+          this.sessionWorkActive()
+        ) {
+          this.deferred = { run, answer };
           this.settleWhenTasksDone();
           return;
         }
-        this.settle(run, reason);
+        this.settleAnswer(run, answer);
         return;
       }
       case 'prompt.aborted': {
@@ -1438,16 +1518,31 @@ export class SessionBridge {
    * client renders the turns' output before the prompt looks answered.
    */
   private settle(run: Run, reason: StopReason): void {
+    this.settleAnswer(run, { stopReason: reason });
+  }
+
+  /**
+   * Retire the run with its answer: a stop reason the editor shows, or the
+   * engine's error for a turn that failed (#5357). A failure skips the next
+   * prompt suggestion — a turn that died has no follow-up to propose — and the
+   * plan stays open, since the turn did not finish its list.
+   */
+  private settleAnswer(run: Run, answer: TurnAnswer): void {
     if (run.settled) return;
     run.settled = true;
     this.release(run);
-    if (reason === 'end_turn') this.finalizePlan();
+    const stopReason = 'stopReason' in answer ? answer.stopReason : undefined;
+    if (stopReason === 'end_turn') this.finalizePlan();
     this.assistant.flushNow();
     this.thought.flushNow();
     void this.outbox.drain().then(() => {
-      run.resolve(reason);
+      if ('error' in answer) {
+        run.reject(answer.error);
+        return;
+      }
+      run.resolve(answer.stopReason);
     });
-    void this.suggestNextPrompt();
+    if ('stopReason' in answer) void this.suggestNextPrompt();
   }
 
   /**
@@ -1558,7 +1653,7 @@ export class SessionBridge {
       ) {
         return;
       }
-      this.settle(pending.run, pending.reason);
+      this.settleAnswer(pending.run, pending.answer);
       this.promoteQueued();
     }, grace);
     this.deferredTimer.unref?.();

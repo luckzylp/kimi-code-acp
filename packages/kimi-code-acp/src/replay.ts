@@ -14,14 +14,20 @@
  *   replayed as the same one-line introduction the live turn posts
  *   (`engine-turn.ts`), not as a wall of XML.
  *
+ * What the user *did* type is replayed as they typed it (#5510): a slash skill
+ * or plugin command as `/name args`, a shell command run in the TUI as
+ * `$ command` followed by its output, and a file tool call with the location
+ * the editor can open. Their stored form is the engine's prompt text, which is
+ * not what the client showed.
+ *
  * The record shape is structural on purpose: the SDK's replay type is generated
  * from the engine and this projection only reads the message fields.
  */
 import type { SessionNotification } from '@agentclientprotocol/sdk/unstable';
 
-import { goalCard, planNotification, type GoalSnapshotLike, type TodoLike } from './activity';
+import { goalCard, notice, planNotification, type GoalSnapshotLike, type TodoLike } from './activity';
 import { describeEngineTurn, isAutonomousOrigin } from './engine-turn';
-import { resultContent, toolKind } from './tool-calls';
+import { resultContent, toolCallLocations, toolKind, type DisplayPathLike } from './tool-calls';
 
 /** One content part, as much as this projection reads. */
 interface ReplayPart {
@@ -29,6 +35,8 @@ interface ReplayPart {
   readonly text?: string;
   readonly think?: string;
   readonly hidden?: boolean;
+  /** `source` marks a part the product added to a prompt (a skill, a hook). */
+  readonly meta?: { readonly source?: string };
 }
 
 interface ReplayToolCall {
@@ -44,6 +52,7 @@ interface ReplayMessage {
   readonly origin?: unknown;
   readonly id?: string;
   readonly toolCalls?: readonly ReplayToolCall[];
+  readonly toolCallDisplays?: Readonly<Record<string, DisplayPathLike>>;
   readonly toolCallId?: string;
   readonly isError?: boolean;
 }
@@ -56,6 +65,15 @@ export interface ReplayRecord {
   readonly turnId?: number;
   /** Present on `goal_updated` records. */
   readonly snapshot?: GoalSnapshotLike | null;
+  /** Present on `turn_ended` records: how a replayed turn finished (#5617). */
+  readonly reason?: string;
+  readonly error?: { readonly code?: string; readonly message?: string } | undefined;
+}
+
+/** What the projection needs beyond the records themselves. */
+export interface ReplayContext {
+  /** The session's own directory: a relative tool path resolves against it. */
+  readonly cwd?: string;
 }
 
 /** The engine user-turn index of each replayed user message, by its id. */
@@ -84,6 +102,15 @@ const STRIP_TAGS = [
   'local-command-stderr',
 ];
 
+/**
+ * `meta.source` values the engine sets on a part it added to a prompt rather
+ * than the user typing it (`@moonshot-ai/core/llm/origin` and
+ * `agent/contextMemory/hookParts`). Read structurally so replay needs neither
+ * package; a stored message carries them, which is what makes them usable here.
+ */
+const SKILL_ACTIVATION_PART_SOURCE = 'skill activation';
+const USER_PROMPT_SUBMIT_HOOK_SOURCE = 'user prompt submit hook';
+
 /** Remove every `<tag>…</tag>` marker (nearest matching close), leaving speech. */
 export function stripInjectedMarkers(text: string): string {
   let result = '';
@@ -109,6 +136,7 @@ export function stripInjectedMarkers(text: string): string {
 export function projectReplay(
   sessionId: string,
   records: readonly ReplayRecord[],
+  context: ReplayContext = {},
 ): SessionNotification[] {
   const out: SessionNotification[] = [];
   let turnId = 0;
@@ -121,19 +149,19 @@ export function projectReplay(
       }
       continue;
     }
+    if (record.type === 'turn_ended') {
+      // A resumed session must show that an earlier turn failed or was
+      // stopped; otherwise history reads as if the agent simply went quiet.
+      const line = endedTurnLine(record);
+      if (line !== undefined) out.push(notice(sessionId, line));
+      continue;
+    }
     if (record.type !== 'message') continue;
     const message = record.message;
     if (message === undefined) continue;
     if (message.role === 'user') {
-      const text = textOf(message.content);
-      if (text === undefined) continue;
-      if (isAutonomousOrigin(message.origin)) {
-        const note = describeEngineTurn(message.origin, text);
-        if (note !== undefined) out.push(userChunk(sessionId, note));
-        continue;
-      }
-      const speech = stripInjectedMarkers(text).trim();
-      if (speech.length > 0) out.push(userChunk(sessionId, speech, message.id));
+      const texts = userTexts(message);
+      for (const text of texts) out.push(userChunk(sessionId, text, message.id));
       continue;
     }
     if (message.role === 'assistant') {
@@ -151,7 +179,9 @@ export function projectReplay(
           if (plan !== null) out.push(plan);
           continue;
         }
-        out.push(toolCallCard(sessionId, turnId, toolCall));
+        out.push(
+          toolCallCard(sessionId, turnId, toolCall, message.toolCallDisplays?.[toolCall.id], context.cwd),
+        );
       }
       continue;
     }
@@ -162,6 +192,116 @@ export function projectReplay(
     }
   }
   return out;
+}
+
+/** A `<tag>`'s unescaped inner text, when the prompt carries one. */
+function tagged(text: string, tag: string): string | undefined {
+  const inner = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(text)?.[1];
+  return inner?.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&amp;', '&');
+}
+
+/**
+ * What a persisted user message reads as, in the user's own terms (#5510).
+ *
+ * Most messages are speech, with the product's own parts stripped. Three
+ * stored shapes are not speech: a shell command run in the TUI (an input line
+ * and an output line), a slash skill or plugin command (whose prompt is the
+ * rendered skill body), and reminders (`injection`), which were never typed.
+ */
+function userTexts(message: ReplayMessage): string[] {
+  const origin = (message.origin ?? undefined) as Record<string, unknown> | undefined;
+  const kind = typeof origin?.['kind'] === 'string' ? (origin['kind'] as string) : undefined;
+  if (origin === undefined) return speechOf(message);
+  if (kind === 'shell_command') {
+    return shellCommandTexts(message.content, origin['phase'] === 'output');
+  }
+  if (kind === 'skill_activation') {
+    if (origin['trigger'] !== 'user-slash') return [];
+    const name = typeof origin['skillName'] === 'string' ? origin['skillName'] : undefined;
+    if (name === undefined) return speechOf(message);
+    return [slashText(`/${name}`, origin['skillArgs'], message.content)];
+  }
+  if (kind === 'plugin_command') {
+    const pluginId = typeof origin['pluginId'] === 'string' ? origin['pluginId'] : undefined;
+    const commandName = typeof origin['commandName'] === 'string' ? origin['commandName'] : undefined;
+    if (pluginId === undefined || commandName === undefined) return speechOf(message);
+    return [slashText(`/${pluginId}:${commandName}`, origin['commandArgs'], message.content)];
+  }
+  if (isAutonomousOrigin(message.origin) || kind === 'system_trigger') {
+    const note = describeEngineTurn(message.origin, textOf(message.content));
+    return note === undefined ? [] : [note];
+  }
+  // The rest of the product's own context: a reminder folded into a turn, a
+  // compaction summary, a hook result, a retried prompt. None was typed, and
+  // the live turn showed none of them as the user's words (#5510).
+  if (kind === 'injection' || kind === 'compaction_summary' || kind === 'hook_result' || kind === 'retry') {
+    return [];
+  }
+  return speechOf(message);
+}
+
+/** The text the user typed: product parts and folded-in reminders removed. */
+function speechOf(message: ReplayMessage): string[] {
+  const parts = message.content.filter(
+    (part) =>
+      part.type === 'text' &&
+      part.meta?.['source'] !== SKILL_ACTIVATION_PART_SOURCE &&
+      part.meta?.['source'] !== USER_PROMPT_SUBMIT_HOOK_SOURCE,
+  );
+  const speech = stripInjectedMarkers(textOf(parts) ?? '').trim();
+  return speech.length === 0 ? [] : [speech];
+}
+
+/** The command line of a TUI shell command, or its output as a fenced block. */
+function shellCommandTexts(content: readonly ReplayPart[], isOutput: boolean): string[] {
+  const text = textOf(content) ?? '';
+  if (!isOutput) {
+    const command = (tagged(text, 'bash-input') ?? text).trim();
+    return command.length === 0 ? [] : [`$ ${command}\n\n`];
+  }
+  const output = [tagged(text, 'bash-stdout'), tagged(text, 'bash-stderr')]
+    .map((stream) => stream?.trimEnd() ?? '')
+    .filter((stream) => stream.length > 0)
+    .join('\n');
+  return output.length === 0 ? [] : [`${fenceFor(output)}\n\n`];
+}
+
+/** A fence longer than any backtick run in `text`, so the block cannot close early. */
+function fenceFor(text: string): string {
+  let longest = 0;
+  let run = 0;
+  for (const character of text) {
+    run = character === '`' ? run + 1 : 0;
+    if (run > longest) longest = run;
+  }
+  const ticks = '`'.repeat(Math.max(3, longest + 1));
+  return `${ticks}\n${text}\n${ticks}`;
+}
+
+/**
+ * A slash command as typed, plus whatever the user attached to it. The stored
+ * content starts with the rendered command body, which the client never showed;
+ * the model-tool and nested-skill activations are not typed speech at all.
+ */
+function slashText(command: string, args: unknown, content: readonly ReplayPart[]): string {
+  const caller = content
+    .slice(1)
+    .flatMap((part) => (part.type === 'text' && part.meta?.['source'] === undefined ? [part.text ?? ''] : []))
+    .join('')
+    .trim();
+  const typed = typeof args === 'string' ? args.trim() : '';
+  if (caller.length > 0) return `${command} ${caller}`;
+  return typed.length === 0 ? command : `${command} ${typed}`;
+}
+
+/** How a replayed turn ended, when the client was not already told. */
+function endedTurnLine(record: ReplayRecord): string | undefined {
+  if (record.reason === 'cancelled') return '[kimi-code] The turn was stopped.';
+  if (record.reason !== 'failed') return undefined;
+  const message = record.error?.message;
+  return message === undefined || message.length === 0
+    ? '[kimi-code] The turn failed.'
+    : `[kimi-code] The turn failed: ${message}`;
 }
 
 function textOf(content: readonly ReplayPart[]): string | undefined {
@@ -191,12 +331,15 @@ interface PromptMessage {
  * The first thing the user actually typed in a message list. Injected context
  * and engine-started prompts are skipped: they are not the user's words. `/title`
  * reads it for a loaded session (replay records) and a resumed one (the stored
- * context), so both name the same prompt.
+ * context), so both name the same prompt. A slash skill reads as the command
+ * the user typed, not as the skill body it expanded into (#5618) — otherwise
+ * the title is the first line of a prompt nobody wrote.
  */
 export function firstTypedPrompt(messages: readonly PromptMessage[]): string | undefined {
   for (const message of messages) {
     if (message.role !== 'user' || isAutonomousOrigin(message.origin)) continue;
-    const text = stripInjectedMarkers(textOf(message.content) ?? '').trim();
+    const [first] = userTexts(message as ReplayMessage);
+    const text = first?.trim() ?? '';
     if (text.length > 0) return text;
   }
   return undefined;
@@ -241,7 +384,20 @@ function assistantPart(sessionId: string, part: ReplayPart): SessionNotification
   return null;
 }
 
-function toolCallCard(sessionId: string, turnId: number, toolCall: ReplayToolCall): SessionNotification {
+/**
+ * A replayed tool card, with the location the editor can open (#5510): the
+ * card is part of the history the user scrolls back to, and a path they can
+ * click is the difference between a log line and a place to look.
+ */
+function toolCallCard(
+  sessionId: string,
+  turnId: number,
+  toolCall: ReplayToolCall,
+  display: DisplayPathLike,
+  cwd: string | undefined,
+): SessionNotification {
+  const args = parseArguments(toolCall.arguments);
+  const locations = toolCallLocations(args, display, cwd);
   return {
     sessionId,
     update: {
@@ -250,7 +406,8 @@ function toolCallCard(sessionId: string, turnId: number, toolCall: ReplayToolCal
       title: toolCall.name,
       kind: toolKind(toolCall.name),
       status: 'pending',
-      rawInput: parseArguments(toolCall.arguments),
+      rawInput: args,
+      ...(locations === undefined ? {} : { locations }),
     },
   };
 }

@@ -39,6 +39,16 @@ const ARG_STALL_MS = 120;
 const TERMINAL_FLUSH_CHARS = 8 * 1024;
 /** Output age at which a partial terminal update is pushed anyway. */
 const TERMINAL_FLUSH_MS = 50;
+/**
+ * A card with no terminal still shows what its tool prints while it runs
+ * (#5525): the editor would otherwise show a command's output only once the
+ * command ended — the one moment a long build makes it useless. Bounded to the
+ * latest 50,000 characters and to one update per 250 ms per call, the same
+ * budget the upstream ACP server uses.
+ */
+const LIVE_OUTPUT_MAX_CHARS = 50_000;
+const LIVE_OUTPUT_FLUSH_MS = 250;
+const LIVE_OUTPUT_TRUNCATED_MARKER = '[…truncated]\n';
 
 export function acpToolCallId(turnId: number, toolCallId: string): string {
   return `${turnId}:${toolCallId}`;
@@ -100,7 +110,10 @@ function isReadableFile(path: string): boolean {
   }
 }
 
-function displayPath(display: ToolInputDisplay | undefined): string | undefined {
+/** What a location needs from a display block: the path it names. */
+export type DisplayPathLike = { readonly kind?: string; readonly path?: string } | undefined;
+
+function displayPath(display: DisplayPathLike): string | undefined {
   if (display === undefined) return undefined;
   if (display.kind === 'file_io' || display.kind === 'diff') return display.path;
   return undefined;
@@ -119,13 +132,18 @@ function argsPath(args: unknown): string | undefined {
 /** Locations the client may open: absolute paths that are regular text files. */
 export function toolCallLocations(
   args: unknown,
-  display: ToolInputDisplay | undefined,
-  cwd: string,
+  display: DisplayPathLike,
+  cwd: string | undefined,
 ): ToolCallLocation[] | undefined {
   for (const candidate of [displayPath(display), argsPath(args)]) {
     if (candidate === undefined) continue;
-    const absolute = isAbsolute(candidate) ? candidate : resolve(cwd, candidate);
-    if (isReadableFile(absolute)) return [{ path: absolute }];
+    // `~` is the user's home in a shell, not in a path, and an attachment URI
+    // is a media file the editor cannot open as text (#5510).
+    if (candidate.startsWith('~') || candidate.startsWith('kimi-file:')) continue;
+    // A relative path means nothing without the session's directory; replay
+    // of a session whose directory is unknown still resolves an absolute one.
+    const absolute = isAbsolute(candidate) ? candidate : cwd === undefined ? undefined : resolve(cwd, candidate);
+    if (absolute !== undefined && isReadableFile(absolute)) return [{ path: absolute }];
   }
   return undefined;
 }
@@ -225,9 +243,18 @@ interface TrackedCall {
   argsText: string;
   argsLengthAtFlush: number;
   argsTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The display block the call rendered: a diff or command names its target. */
+  readonly display: ToolInputDisplay | undefined;
   readonly terminalId: string | undefined;
   terminalBuffer: string;
   terminalTimer: ReturnType<typeof setTimeout> | undefined;
+  /** A card without a terminal streams its output as text content. */
+  liveText: string;
+  liveTruncated: boolean;
+  /** The next `tool.updated` output offset this card expects. */
+  liveNextOffset: number;
+  liveUnsent: boolean;
+  liveTimer: ReturnType<typeof setTimeout> | undefined;
   exitCode: number | undefined;
   signal: string | undefined;
   readonly startedAt: number;
@@ -253,16 +280,41 @@ export class ToolCalls {
     this.now = options.now ?? (() => Date.now());
   }
 
-  /** The card to attach a permission request to, while the call is pending. */
+  /**
+   * The card to attach a permission request to, while the call is pending.
+   *
+   * The approval prompt is the one moment a user decides about a command, so
+   * it carries the complete command, the directory it runs in and the file it
+   * targets — a truncated title is not enough to judge (#5403).
+   */
   pendingCall(toolCallId: string): ToolCallUpdate | undefined {
     const call = this.calls.get(toolCallId);
     if (call === undefined) return undefined;
+    const args = parseArgs(call.argsText);
+    const content: ToolCallContent[] = [];
+    if (call.display?.kind === 'diff') {
+      content.push({
+        type: 'diff',
+        path: call.display.path,
+        oldText: call.display.before,
+        newText: call.display.after,
+      });
+    } else if (call.display?.kind === 'command') {
+      content.push({ type: 'content', content: { type: 'text', text: call.display.command } });
+      content.push({
+        type: 'content',
+        content: { type: 'text', text: `Working directory\n${commandCwd(call.display, this.options.cwd())}` },
+      });
+    }
+    const locations = toolCallLocations(args, call.display, this.options.cwd());
     return {
       toolCallId: call.acpId,
       title: call.title,
       kind: call.kind,
       status: 'in_progress',
-      rawInput: parseArgs(call.argsText),
+      rawInput: args,
+      ...(content.length === 0 ? {} : { content }),
+      ...(locations === undefined ? {} : { locations }),
     };
   }
 
@@ -286,9 +338,15 @@ export class ToolCalls {
       argsText: stringifyArgs(event.args),
       argsLengthAtFlush: stringifyArgs(event.args).length,
       argsTimer: undefined,
+      display: event.display as ToolInputDisplay | undefined,
       terminalId,
       terminalBuffer: '',
       terminalTimer: undefined,
+      liveText: '',
+      liveTruncated: false,
+      liveNextOffset: 0,
+      liveUnsent: false,
+      liveTimer: undefined,
       exitCode: undefined,
       signal: undefined,
       startedAt: this.now(),
@@ -349,6 +407,8 @@ export class ToolCalls {
       } else {
         call.terminalTimer ??= this.armTerminalFlush(call);
       }
+    } else if (event.output !== undefined && call.terminalId === undefined) {
+      this.appendLiveOutput(call, event.output);
     }
 
     this.emit({
@@ -367,6 +427,9 @@ export class ToolCalls {
     if (call === undefined) return;
     this.flushArgs(call);
     this.flushTerminal(call);
+    // The result replaces the card's content; live output stops here so a late
+    // chunk cannot overwrite the finished result with a partial stream.
+    this.endLiveOutput(call);
     const status: ToolCallStatus = event.isError === true ? 'failed' : 'completed';
     const meta =
       call.terminalId === undefined
@@ -443,6 +506,7 @@ export class ToolCalls {
   private clear(call: TrackedCall): void {
     if (call.argsTimer !== undefined) clearTimeout(call.argsTimer);
     if (call.terminalTimer !== undefined) clearTimeout(call.terminalTimer);
+    this.endLiveOutput(call);
   }
 
   private armArgsFlush(call: TrackedCall): ReturnType<typeof setTimeout> {
@@ -462,8 +526,9 @@ export class ToolCalls {
     if (call.argsText.length === call.argsLengthAtFlush) return;
     call.argsLengthAtFlush = call.argsText.length;
     // The terminal owns the content of a command card; replacing it with the
-    // streaming arguments would take the running output off the screen.
-    if (call.terminalId !== undefined) return;
+    // streaming arguments would take the running output off the screen. Live
+    // output owns it once it starts for the same reason (#5525).
+    if (call.terminalId !== undefined || call.liveText.length > 0) return;
     this.emit({
       sessionId: this.options.sessionId,
       update: {
@@ -503,6 +568,60 @@ export class ToolCalls {
             : { terminal_output: { terminal_id: call.terminalId, data } },
       },
     });
+  }
+
+  /**
+   * A card without a display terminal streams what its tool prints while the
+   * tool runs (#5525). The text is what the editor shows in place of the
+   * arguments once output starts; it is bounded to the latest
+   * {@link LIVE_OUTPUT_MAX_CHARS} and pushed at most once per
+   * {@link LIVE_OUTPUT_FLUSH_MS} per call.
+   */
+  private appendLiveOutput(call: TrackedCall, output: { readonly offset: number; readonly text: string }): void {
+    if (output.text.length === 0 || output.offset !== call.liveNextOffset) return;
+    call.liveNextOffset += Buffer.byteLength(output.text);
+    const combined = call.liveText + output.text;
+    call.liveTruncated ||= combined.length > LIVE_OUTPUT_MAX_CHARS;
+    call.liveText =
+      combined.length > LIVE_OUTPUT_MAX_CHARS ? combined.slice(-LIVE_OUTPUT_MAX_CHARS) : combined;
+    call.liveUnsent = true;
+    // The first chunk goes out at once: a card that waits 250 ms for its first
+    // line looks stalled, and the interval only exists to bound the rate.
+    if (call.liveTimer === undefined) this.flushLiveOutput(call);
+  }
+
+  private flushLiveOutput(call: TrackedCall): void {
+    if (call.liveTimer !== undefined) {
+      clearTimeout(call.liveTimer);
+      call.liveTimer = undefined;
+    }
+    if (!call.liveUnsent || call.liveText.length === 0) return;
+    call.liveUnsent = false;
+    const text = call.liveTruncated ? `${LIVE_OUTPUT_TRUNCATED_MARKER}${call.liveText}` : call.liveText;
+    this.emit({
+      sessionId: this.options.sessionId,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: call.acpId,
+        content: [{ type: 'content', content: { type: 'text', text } }],
+      },
+    });
+    const timer = setTimeout(() => {
+      call.liveTimer = undefined;
+      // Only a chunk that arrived meanwhile earns another update; an idle card
+      // must not keep a timer alive for the rest of the turn.
+      if (call.liveUnsent) this.flushLiveOutput(call);
+    }, LIVE_OUTPUT_FLUSH_MS);
+    timer.unref?.();
+    call.liveTimer = timer;
+  }
+
+  private endLiveOutput(call: TrackedCall): void {
+    if (call.liveTimer !== undefined) {
+      clearTimeout(call.liveTimer);
+      call.liveTimer = undefined;
+    }
+    call.liveUnsent = false;
   }
 
   private emit(notification: SessionNotification): void {

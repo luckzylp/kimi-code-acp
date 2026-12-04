@@ -40,7 +40,7 @@ export function acpModeToToggles(id: AcpModeId): { readonly plan: boolean; reado
 }
 
 /** The mode the engine's status corresponds to. */
-export function modeOf(status: SessionStatus): AcpModeId {
+export function modeOf(status: { readonly planMode: boolean; readonly permission: string }): AcpModeId {
   if (status.planMode) return 'plan';
   if (status.permission === 'yolo') return 'yolo';
   if (status.permission === 'auto') return 'auto';

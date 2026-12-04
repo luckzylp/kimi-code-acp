@@ -78,3 +78,49 @@ describe('settleTurn', () => {
     expect(JSON.stringify(card.update.content)).toContain('ls -la');
   });
 });
+
+describe('pendingCall', () => {
+  it('carries the whole command and the directory it runs in', () => {
+    const emitted: unknown[] = [];
+    const calls = new ToolCalls({
+      sessionId: 'session_test',
+      cwd: () => '/tmp',
+      shadowTerminals: false,
+      emit: (notification) => emitted.push(notification),
+    });
+    calls.started({
+      turnId: 1,
+      toolCallId: 'call_1',
+      name: 'Bash',
+      args: { command: 'rm -rf build && npm run build', timeout: 60 },
+      display: { kind: 'command', command: 'rm -rf build && npm run build', cwd: '/data/project/app' },
+    } as never);
+    const pending = calls.pendingCall('call_1');
+    const texts = (pending?.content ?? [])
+      .map((entry) => (entry.type === 'content' ? entry.content.text : ''))
+      .join('\n');
+    // Not a truncated title: the command and its directory both reach the user.
+    expect(texts).toContain('rm -rf build && npm run build');
+    expect(texts).toContain('Working directory\n/data/project/app');
+  });
+
+  it('names the file an edit touches', () => {
+    const emitted: unknown[] = [];
+    const calls = new ToolCalls({
+      sessionId: 'session_test',
+      cwd: () => import.meta.dirname,
+      shadowTerminals: false,
+      emit: (notification) => emitted.push(notification),
+    });
+    calls.started({
+      turnId: 1,
+      toolCallId: 'call_2',
+      name: 'Edit',
+      args: { file_path: 'tool-calls.test.ts', old_string: 'a', new_string: 'b' },
+      display: { kind: 'diff', path: 'tool-calls.test.ts', before: 'a', after: 'b' },
+    } as never);
+    const pending = calls.pendingCall('call_2');
+    expect(pending?.locations).toEqual([{ path: `${import.meta.dirname}/tool-calls.test.ts` }]);
+    expect(pending?.content?.[0]).toMatchObject({ type: 'diff', path: 'tool-calls.test.ts' });
+  });
+});
