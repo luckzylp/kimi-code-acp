@@ -31,11 +31,11 @@ jobs:
       - name: Fetch and install the pinned upstream tag
         run: node scripts/upstream.mjs
 
+      - name: Vendor boundary
+        run: node scripts/check-boundary.mjs
+
       - name: Type-check the adapter
         run: node scripts/typecheck.mjs
-
-      - name: Zed install-path resolution
-        run: npm run test:zed-paths
 
       - name: Unit tests
         run: node scripts/test.mjs
@@ -105,3 +105,132 @@ jobs:
           name: acp-tck-report
           path: build/acp-tck/*.json
           if-no-files-found: warn
+
+  # One standalone executable per platform, the shape the official kimi-code
+  # release ships: Node's single executable application, so a client installs
+  # the agent as one file and needs no Node on PATH.
+  native:
+    name: Native executable (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x64
+            exe: kimi-acp
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            exe: kimi-acp
+          - os: macos-15-intel
+            target: darwin-x64
+            exe: kimi-acp
+          - os: macos-15
+            target: darwin-arm64
+            exe: kimi-acp
+          - os: windows-2025
+            target: win32-x64
+            exe: kimi-acp.exe
+          - os: windows-11-arm
+            target: win32-arm64
+            exe: kimi-acp.exe
+    env:
+      KIMI_PNPM_STORE_DIR: ${{ github.workspace }}/.pnpm-store
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Restore the pnpm store
+        uses: actions/cache@v6
+        with:
+          path: .pnpm-store
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('upstream.json') }}
+          restore-keys: pnpm-store-${{ runner.os }}-
+
+      - name: Fetch and install the pinned upstream tag
+        run: node scripts/upstream.mjs
+
+      - name: Build the standalone executable
+        run: node scripts/native.mjs
+
+      - name: Smoke the executable
+        run: node scripts/smoke.mjs
+        env:
+          KIMI_ACP_BINARY: ${{ github.workspace }}/build/native/bin/${{ matrix.target }}/${{ matrix.exe }}
+
+      # The full suite once, where it is cheapest: it exercises the ACP
+      # transport's `mcp-bridge` re-entry, which resolves differently inside a
+      # single executable application.
+      - name: End-to-end against the executable
+        if: matrix.target == 'linux-x64'
+        run: node scripts/e2e.mjs
+        env:
+          KIMI_ACP_BINARY: ${{ github.workspace }}/build/native/bin/linux-x64/kimi-acp
+
+      - name: Upload the executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: kimi-acp-${{ matrix.target }}
+          path: build/native/artifacts/kimi-acp-${{ matrix.target }}.zip*
+          if-no-files-found: error
+
+  # A tag publishes what the run built: the npm tarball and one executable per
+  # platform, each with its digest, on one GitHub release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [verify, native]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      KIMI_PNPM_STORE_DIR: ${{ github.workspace }}/.pnpm-store
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Restore the pnpm store
+        uses: actions/cache@v6
+        with:
+          path: .pnpm-store
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('upstream.json') }}
+          restore-keys: pnpm-store-${{ runner.os }}-
+
+      - name: Fetch and install the pinned upstream tag
+        run: node scripts/upstream.mjs
+
+      - name: Build the bundle
+        run: node scripts/build.mjs
+
+      - name: Pack the npm tarball
+        run: node scripts/pack.mjs
+
+      - name: Download the executables
+        uses: actions/download-artifact@v5
+        with:
+          path: build/native/artifacts
+          pattern: kimi-acp-*
+          merge-multiple: true
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/moonshot-ai-kimi-code-acp-*.tgz
+            build/native/artifacts/kimi-acp-*.zip
+            build/native/artifacts/kimi-acp-*.zip.sha256
+          generate_release_notes: true

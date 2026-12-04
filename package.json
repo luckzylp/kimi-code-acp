@@ -14,15 +14,14 @@
     "typecheck": "node scripts/typecheck.mjs",
     "smoke": "node scripts/smoke.mjs",
     "e2e": "node scripts/e2e.mjs",
-    "verify": "npm run typecheck && npm run test:zed-paths && npm run test && npm run build && npm run smoke && npm run e2e && npm run test:protocol && npm run pack",
+    "verify": "npm run typecheck && npm run test && npm run build && npm run smoke && npm run e2e && npm run test:protocol && npm run pack",
     "pack": "node scripts/pack.mjs",
     "test": "node scripts/test.mjs",
-    "test:zed-paths": "node --test scripts/lib/zed-paths.test.mjs",
     "test:protocol": "node scripts/protocol-suite.mjs",
     "tck": "node scripts/tck.mjs",
     "tck:v1": "node scripts/tck.mjs --suite 1",
     "tck:v2": "node scripts/tck.mjs --suite 2",
-    "sync:zed": "node scripts/install-zed.mjs",
-    "check:boundary": "node scripts/check-boundary.mjs"
+    "check:boundary": "node scripts/check-boundary.mjs",
+    "native": "node scripts/native.mjs"
   }
 }
