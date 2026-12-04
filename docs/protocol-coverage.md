@@ -4,7 +4,7 @@ Audit of the adapter against the ACP schemas shipped with
 `@agentclientprotocol/sdk@2.12.1` (v1 uses its `unstable` surface,
 `schema/v1/schema.unstable.json`; v2 uses `experimental/v2/unstable`, the
 `v2.0.0-beta` draft of the same release), as of
-`@moonshot-ai/kimi-code-acp@0.38.1` on `@moonshot-ai/kimi-code@2.9.0`.
+`@moonshot-ai/kimi-code-acp@0.38.2` on `@moonshot-ai/kimi-code@2.9.0`.
 
 Legend: **implemented** — advertised and handled; **not used** — the client
 capability exists, but this agent intentionally does not use it; **not
