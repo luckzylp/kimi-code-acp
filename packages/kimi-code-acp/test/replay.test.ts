@@ -70,7 +70,7 @@ describe('a replayed user turn', () => {
 });
 
 describe('a replayed slash command', () => {
-  it('reads a skill back as the command the user typed', () => {
+  it('reads a skill back as the $ command the user typed', () => {
     const records = [
       userMessage({
         content: [
@@ -86,7 +86,7 @@ describe('a replayed slash command', () => {
         },
       }),
     ];
-    expect(chunks(records)).toEqual(['/simplify the src/parser.ts file']);
+    expect(chunks(records)).toEqual(['$simplify the src/parser.ts file']);
   });
 
   it('keeps the arguments when the user attached nothing', () => {
@@ -96,7 +96,7 @@ describe('a replayed slash command', () => {
         origin: { kind: 'skill_activation', skillName: 'review', trigger: 'user-slash', skillArgs: 'all' },
       }),
     ];
-    expect(chunks(records)).toEqual(['/review all']);
+    expect(chunks(records)).toEqual(['$review all']);
   });
 
   it('drops a skill the model activated on its own', () => {

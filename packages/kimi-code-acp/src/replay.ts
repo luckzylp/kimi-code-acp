@@ -219,7 +219,8 @@ function userTexts(message: ReplayMessage): string[] {
     if (origin['trigger'] !== 'user-slash') return [];
     const name = typeof origin['skillName'] === 'string' ? origin['skillName'] : undefined;
     if (name === undefined) return speechOf(message);
-    return [slashText(`/${name}`, origin['skillArgs'], message.content)];
+    // The command menu advertises a skill as `$name`; replay it that way.
+    return [slashText(`$${name}`, origin['skillArgs'], message.content)];
   }
   if (kind === 'plugin_command') {
     const pluginId = typeof origin['pluginId'] === 'string' ? origin['pluginId'] : undefined;

@@ -121,7 +121,7 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 | `tool_call` | implemented | title, kind, status, `rawInput`, diff content, readable-file locations, `_meta.terminal_info` |
 | `tool_call_update` | implemented | streamed arguments, status, result preview, `rawOutput`, `_meta.terminal_output` / `terminal_exit`. A card with **no** terminal streams what its tool prints while it runs — the latest 50,000 characters, prefixed `[…truncated]` once output was cut, at most one update per 250 ms per call — instead of showing output only when the tool ends |
 | `plan` | implemented | from the engine's `TodoList` display; an emptied list clears it, and an `in_progress` item is closed when the session goes idle; replayed from history |
-| `available_commands_update` | implemented | only commands with no native ACP surface: goal, swarm, tower, compact, status, usage, title, undo, tasks, mcp, init, plus session skills. `/model`, `/effort`, `/plugins`, `/permission`, `/logout`, `/help`, `/plan`, `/yolo`, `/auto` and plugin commands are removed entirely — model/effort and modes live in the config pickers and `session/set_mode`, logout is the ACP `logout` request, help is the client's own; `/add-dir` stays callable but hidden |
+| `available_commands_update` | implemented | only commands with no native ACP surface: goal, swarm, tower, compact, status, usage, title, undo, tasks, mcp, init, plus session skills — a skill is advertised as `$name` (Codex's spelling) so the menu tells it apart from the product's own `/commands`. A prompt may invoke it as `$name args` or `/$name args`; a bare `/name` still activates a skill of that name, so prompts written before the `$` form keep working. `/model`, `/effort`, `/plugins`, `/permission`, `/logout`, `/help`, `/plan`, `/yolo`, `/auto` and plugin commands are removed entirely — model/effort and modes live in the config pickers and `session/set_mode`, logout is the ACP `logout` request, help is the client's own; `/add-dir` stays callable but hidden |
 | `current_mode_update` | implemented | `session/set_mode` and the engine's own status changes (see `session/set_mode`); a mode the client already shows is not repeated |
 | `config_option_update` | implemented | model / thinking / mode changes |
 | `session_info_update` | implemented | generated/fallback/user titles and `updatedAt`; the engine's prompt-derived placeholder is filtered |
@@ -206,7 +206,7 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 - **Replay rules** (`src/replay.ts`): only what the user typed is replayed as
   their message — folded-in reminders, compaction summaries, hook results and
   retried prompts are left out. A slash skill or plugin command replays as
-  `/name args` (the command the session advertises for that skill) plus any text
+  `$name args` (the command the session advertises for that skill) plus any text
   the user attached, not as the rendered skill body; a shell command run in the
   TUI replays as `$ command` followed by its output in a code block, instead of
   the raw `<bash-input>`/`<bash-stdout>` text. A replayed file tool call carries

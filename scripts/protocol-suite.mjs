@@ -1999,14 +1999,41 @@ test('a workspace skill is advertised and invocable', async () => {
           updates(agent).some(
             (update) =>
               update.sessionUpdate === 'available_commands_update' &&
-              (update.availableCommands ?? []).some((command) => command.name === 'suite-skill'),
+              (update.availableCommands ?? []).some((command) => command.name === '$suite-skill'),
           ),
         'the skill command',
       );
-      const response = await prompt(agent, sessionId, '/suite-skill do the thing', 60_000);
+      // `$name` is the advertised spelling; `/$name` is what a client that
+      // prefixes its menu entries sends back.
+      const response = await prompt(agent, sessionId, '$suite-skill do the thing', 60_000);
       if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
       const body = provider.requests[0]?.body ?? '';
       if (!body.includes(marker)) throw new Error('the skill body was not activated');
+    },
+  );
+});
+
+test('a skill still answers to its legacy /name spelling', async () => {
+  const marker = 'LEGACY-SKILL-MARKER';
+  await withAgent(
+    {
+      script: [{ kind: 'text', text: 'skill used' }],
+      setupHome: (homeDir) => {
+        const dir = join(homeDir, 'skills', 'legacy-skill');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(
+          join(dir, 'SKILL.md'),
+          `---\nname: legacy-skill\ndescription: A skill invoked the old way.\n---\n\n# Legacy\n\n${marker}\n`,
+        );
+      },
+    },
+    async ({ agent, provider, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      const response = await prompt(agent, sessionId, '/legacy-skill now', 60_000);
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+      const body = provider.requests[0]?.body ?? '';
+      if (!body.includes(marker)) throw new Error('the legacy spelling did not activate the skill');
     },
   );
 });
@@ -3017,7 +3044,7 @@ test('rewind reaches a skill turn and drops what follows it', async () => {
       await boot(agent, { capabilities });
       const sessionId = await newSession(agent, workDir);
       await prompt(agent, sessionId, 'first question');
-      await prompt(agent, sessionId, '/suite-skill do the thing');
+      await prompt(agent, sessionId, '$suite-skill do the thing');
       await prompt(agent, sessionId, 'third question');
       const cursors = updates(agent).filter((update) => update.sessionUpdate === 'cursor_update');
       // Live cursors exist for the skill turn and the third prompt (the first

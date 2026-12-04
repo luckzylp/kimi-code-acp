@@ -678,7 +678,9 @@ async function availableCommands(session: KimiSession): Promise<AvailableCommand
   let skills: AvailableCommand[] = [];
   try {
     skills = (await session.listSkills()).map((skill) => ({
-      name: skill.name,
+      // Skills are invoked with `$`, the way Codex spells them, so the command
+      // menu tells them apart from the product's own `/commands`.
+      name: skillCommandName(skill.name),
       description: skill.description,
       input: { hint: 'arguments' },
     }));
@@ -686,6 +688,11 @@ async function availableCommands(session: KimiSession): Promise<AvailableCommand
     skills = [];
   }
   return [...availableBuiltinCommands(), ...skills];
+}
+
+/** The advertised name of a skill: `$name`, never a bare command name. */
+export function skillCommandName(name: string): string {
+  return name.startsWith('$') ? name : `$${name}`;
 }
 
 /**
@@ -1482,14 +1489,23 @@ export async function prompt(
 }
 
 /**
- * A prompt that starts with `/skill` activates that skill, the way the TUI and
- * Claude Code treat custom slash commands. Unknown names are plain text.
+ * A prompt that starts with `$skill` activates that skill, the way Codex spells
+ * them; `/$skill` is accepted too, because a client that renders its command
+ * menu as `/` + name sends it back that way. A bare `/name` still activates a
+ * skill whose name it matches, so prompts written before the `$` form and
+ * clients that only know `/` keep working. Unknown names are plain text.
  */
 async function matchSkill(
   session: KimiSession,
   text: string,
 ): Promise<{ name: string; args?: string } | undefined> {
-  const match = /^\/([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  const trimmed = text.trim();
+  // A leading `/` is the client's spelling of a command; the `$` after it is
+  // what marks a skill.
+  const afterSlash = trimmed.startsWith('/') ? trimmed.slice(1) : trimmed;
+  const marked = afterSlash.startsWith('$');
+  const body = marked ? afterSlash.slice(1) : afterSlash;
+  const match = /^([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(body);
   if (match === null) return undefined;
   const name = match[1];
   if (name === undefined) return undefined;
