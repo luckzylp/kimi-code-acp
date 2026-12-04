@@ -49,6 +49,9 @@ jobs:
       - name: End-to-end turn, cancel, tool card, shadow terminal
         run: node scripts/e2e.mjs
 
+      - name: Protocol suite
+        run: node scripts/protocol-suite.mjs
+
       - name: Package and install
         run: node scripts/pack.mjs
 
