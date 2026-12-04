@@ -56,13 +56,13 @@ kimi-acp --version
 Options (the `KIMI_ACP_*` environment variables are the same knobs):
 
 ```sh
-sh scripts/install.sh --version 0.38.0     # a specific release (default: latest)
+sh scripts/install.sh --version 0.38.1     # a specific release (default: latest)
 sh scripts/install.sh --dir ~/bin          # somewhere else
 sh scripts/install.sh --dry-run            # print the plan, change nothing
 ```
 
 ```powershell
-.\install.ps1 -Version 0.38.0 -Dir "$env:USERPROFILE\bin" -DryRun
+.\install.ps1 -Version 0.38.1 -Dir "$env:USERPROFILE\bin" -DryRun
 ```
 
 The installers fetch `kimi-acp-<target>.zip` plus its `.sha256` from the release,
@@ -143,6 +143,53 @@ or allow it once in System Settings → Privacy & Security.
 Build it locally with `node scripts/native.mjs` (the result lands in
 `build/native/bin/<platform>/`); CI builds the same thing for the six targets
 in the `native` job.
+
+### Which agent am I talking to?
+
+Two agents can be installed side by side: this adapter, and the official
+`kimi acp` that Zed's agent registry runs under the name **Kimi Code**. They
+answer `/status` differently, which is the quickest way to tell them apart:
+
+```
+Adapter: kimi-code-acp 0.38.1 (standalone)     # this adapter
+Model: smitai/deepseek-flash
+Thinking: medium
+Permission: manual
+Plan mode: off
+Swarm mode: off
+Context: 0 / 1,000,000 tokens (0%)
+```
+
+```
+Session: session_eeb8e26f-…                    # the official kimi acp
+Model: smitai/deepseek-flash (thinking: on)
+Mode: default
+Working directory: E:/cbn_project/…
+```
+
+If a session shows the second block, the editor is running the registry agent,
+not this one — no configuration of this adapter is involved. Check, in order:
+
+1. **Name the entry something else.** A key in `agent_servers` that collides
+   with the registry agent (`"Kimi Code"`) merges or overrides it; use
+   `"kimi-code-acp"` as above.
+2. **Point `command` at the file you installed.** Windows:
+   `%LOCALAPPDATA%\Programs\kimi-acp\kimi-acp.exe` — in JSON either
+   `C:\\Users\\you\\AppData\\Local\\Programs\\kimi-acp\\kimi-acp.exe` or
+   `C:/Users/you/AppData/Local/Programs/kimi-acp/kimi-acp.exe`. A bare
+   `kimi-acp` only works if the *editor's* environment has the directory on
+   `PATH`, and a GUI started before the install may not.
+3. **Confirm the binary first, outside the editor:**
+   ```powershell
+   & "$env:LOCALAPPDATA\Programs\kimi-acp\kimi-acp.exe" --version
+   ```
+   It must print `kimi-acp 0.38.1`; `--help` documents `kimi-acp login`.
+4. **Pick the agent in the panel** by the name from step 1 (Zed shows one entry
+   per `agent_servers` key).
+
+`/status` reports the executable the answer came from as `(standalone)` for a
+release binary and `(node <main.mjs>)` for the npm bundle, so a screenshot is
+enough to say which of the two is installed.
 
 ## Custom API key
 

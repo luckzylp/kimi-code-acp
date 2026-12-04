@@ -11,6 +11,8 @@
  * A command answers with text in the transcript, or with a prompt to submit
  * (`/swarm <task>` turns swarm mode on and then submits the task).
  */
+import { isSea } from 'node:sea';
+
 import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable';
 import type { KimiHarness, Session as KimiSession } from '@moonshot-ai/kimi-code-sdk';
 
@@ -51,6 +53,16 @@ interface SlashCommandSpec {
 
 
 
+/**
+ * How this process runs, for the one question `/status` cannot answer from the
+ * session: which adapter am I talking to? Two agents can be installed side by
+ * side (this one and the official `kimi acp`), and their `/status` output is
+ * the only place a screenshot shows the difference.
+ */
+function packaging(): string {
+  return isSea() ? 'standalone' : `node ${process.argv[1] ?? 'bundle'}`;
+}
+
 const STATUS: SlashCommandSpec = {
   name: 'status',
   description: 'Show the model, mode and context status of this session',
@@ -61,7 +73,7 @@ const STATUS: SlashCommandSpec = {
       : 0;
     return {
       text: [
-        `Adapter: kimi-code-acp ${VERSION}`,
+        `Adapter: kimi-code-acp ${VERSION} (${packaging()})`,
         `Model: ${status.model ?? '(default)'}`,
         `Thinking: ${status.thinkingEffort}`,
         `Permission: ${status.permission}`,
