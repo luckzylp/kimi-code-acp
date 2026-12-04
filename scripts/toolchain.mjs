@@ -106,10 +106,27 @@ function resolvePnpm(upstreamDir, nodeDir) {
   const node = nodeDir === undefined ? process.execPath : join(nodeDir, 'node');
   const pinned = pinnedPnpm(upstreamDir);
   if (pinned !== undefined) {
-    const binary = join(homedir(), '.cache', 'node', 'corepack', 'v1', 'pnpm', pinned, 'bin', 'pnpm.cjs');
-    if (existsSync(binary)) return { node, prefix: [binary], version: pinned, source: 'corepack-cache' };
+    for (const root of corepackRoots()) {
+      const binary = join(root, 'v1', 'pnpm', pinned, 'bin', 'pnpm.cjs');
+      if (existsSync(binary)) return { node, prefix: [binary], version: pinned, source: 'corepack-cache' };
+    }
   }
   return { node: 'pnpm', prefix: [], version: pinned, source: 'path' };
+}
+
+/**
+ * Where corepack keeps its downloaded package managers. Windows uses the
+ * per-user app data directory rather than `~/.cache`, and running the `.cjs`
+ * directly is what keeps `pnpm` off the shell there.
+ */
+function corepackRoots() {
+  const roots = [join(homedir(), '.cache', 'node', 'corepack')];
+  const localAppData = process.env['LOCALAPPDATA'];
+  if (localAppData !== undefined && localAppData.length > 0) {
+    roots.push(join(localAppData, 'node', 'corepack'));
+    roots.push(join(localAppData, 'node', 'Cache', 'corepack'));
+  }
+  return roots;
 }
 
 /**
@@ -159,10 +176,34 @@ function readNodeVersion(nodeDir) {
   }
 }
 
+/**
+ * Quote one Windows command-line argument.
+ *
+ * `cmd.exe /c` re-parses the string, so an argument with a space (a workspace
+ * path, a store directory) has to arrive quoted.
+ */
+function quoteWindowsArg(part) {
+  return /[\s"]/u.test(part) ? `"${part.replaceAll('"', '""')}"` : part;
+}
+
+/**
+ * How to spawn pnpm: a node script is run by node, but a `pnpm` found on PATH
+ * is a `.cmd` shim on Windows and Node refuses to spawn one directly, so that
+ * case goes through the shell.
+ */
+function pnpmSpawn(toolchain, args) {
+  const { node, prefix } = toolchain.pnpm;
+  if (process.platform === 'win32' && node === 'pnpm') {
+    const command = process.env['ComSpec'] ?? 'cmd.exe';
+    return { command, args: ['/d', '/s', '/c', ['pnpm', ...args].map(quoteWindowsArg).join(' ')] };
+  }
+  return { command: node, args: [...prefix, ...args] };
+}
+
 /** Run pnpm with the resolved toolchain, inheriting stdio. */
 export function runPnpm(toolchain, args, options = {}) {
-  const { node, prefix } = toolchain.pnpm;
-  const shown = [node === process.execPath ? 'node' : node, ...prefix, ...args].join(' ');
+  const spawn = pnpmSpawn(toolchain, args);
+  const shown = [spawn.command === process.execPath ? 'node' : spawn.command, ...spawn.args].join(' ');
   process.stderr.write(`[pnpm] ${shown}\n`);
-  return execFileSync(node, [...prefix, ...args], { stdio: 'inherit', ...options });
+  return execFileSync(spawn.command, spawn.args, { stdio: 'inherit', ...options });
 }
