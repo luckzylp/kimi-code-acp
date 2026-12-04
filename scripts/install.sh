@@ -85,15 +85,36 @@ if [ -z "$INSTALL_DIR" ]; then
   INSTALL_DIR="${HOME}/.local/bin"
 fi
 
+# The latest tag, from the release page's redirect — `github.com/<repo>/releases/latest`
+# answers with `/releases/tag/vX.Y.Z` and is not subject to the API's per-IP
+# limit, which a shared address reaches quickly.
+resolve_latest_tag() {
+  releases="https://github.com/${REPO}/releases/latest"
+  if command -v curl >/dev/null 2>&1; then
+    final="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$releases" 2>/dev/null)" || final=""
+  else
+    final="$(wget -qO /dev/null --server-response "$releases" 2>&1 |
+      sed -n 's/^ *Location: *\(.*\/releases\/tag\/.*\)$/\1/p' | head -n 1)" || final=""
+  fi
+  case "$final" in
+    */releases/tag/*) printf '%s\n' "${final##*/}" ;;
+    *) : ;;
+  esac
+}
+
 if [ -z "$VERSION" ]; then
   if [ -n "$BASE_URL" ]; then
     die "a --base-url needs a --version (there is no 'latest' in a plain directory)"
   fi
-  api="https://api.github.com/repos/${REPO}/releases/latest"
-  if command -v curl >/dev/null 2>&1; then
-    tag="$(curl -fsSL "$api" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
-  else
-    tag="$(wget -qO- "$api" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  tag="$(resolve_latest_tag)"
+  if [ -z "$tag" ]; then
+    # The API answers the same question, when this address has quota left.
+    api="https://api.github.com/repos/${REPO}/releases/latest"
+    if command -v curl >/dev/null 2>&1; then
+      tag="$(curl -fsSL "$api" 2>/dev/null | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+    else
+      tag="$(wget -qO- "$api" 2>/dev/null | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+    fi
   fi
   [ -n "$tag" ] || die "could not resolve the latest release; pass --version"
   VERSION="${tag#v}"

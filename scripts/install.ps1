@@ -64,10 +64,34 @@ if (-not $Dir) {
 if (-not $Version -and $env:KIMI_ACP_VERSION) { $Version = $env:KIMI_ACP_VERSION }
 if (-not $BaseUrl -and $env:KIMI_ACP_BASE_URL) { $BaseUrl = $env:KIMI_ACP_BASE_URL }
 
+# The latest tag, from the release page's redirect: `github.com/<repo>/releases/latest`
+# answers with `/releases/tag/vX.Y.Z` and is not subject to the API's per-IP
+# limit, which a shared address reaches quickly. The API answers the same
+# question when the redirect cannot be read.
+function Resolve-LatestTag {
+    $location = $null
+    try {
+        $response = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+        $location = $response.Headers['Location']
+    } catch {
+        $response = $_.Exception.Response
+        if ($response -ne $null) { $location = $response.Headers['Location'] }
+    }
+    if (-not $location) {
+        try {
+            return (Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest").tag_name
+        } catch {
+            return $null
+        }
+    }
+    if ($location -match '/releases/tag/(.+)$') { return $Matches[1] }
+    return $null
+}
+
 if (-not $Version) {
     if ($BaseUrl) { Fail 'a -BaseUrl needs a -Version (there is no "latest" in a plain directory)' }
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
-    $Version = $release.tag_name
+    $Version = Resolve-LatestTag
+    if (-not $Version) { Fail 'could not resolve the latest release; pass -Version' }
 }
 $Version = $Version -replace '^v', ''
 
