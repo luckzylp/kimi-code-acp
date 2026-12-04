@@ -184,6 +184,22 @@ jobs:
           test -x "$RUNNER_TEMP/release/kimi-acp"
           "$RUNNER_TEMP/release/kimi-acp" --version
 
+      # The installer a user pipes into a shell, run against this job's own
+      # artifacts: platform/arch detection, checksum, unpack and PATH advice.
+      - name: Run the install script against the artifacts
+        if: runner.os != 'Windows'
+        run: |
+          sh scripts/install.sh --version 0.0.0 --base-url "file://$PWD/build/native/artifacts" --dir "$RUNNER_TEMP/installed"
+          "$RUNNER_TEMP/installed/kimi-acp" --version
+
+      - name: Syntax-check the PowerShell installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install.ps1", [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | Out-String | Write-Error; exit 1 }
+
       - name: Upload the executable
         uses: actions/upload-artifact@v4
         with:
