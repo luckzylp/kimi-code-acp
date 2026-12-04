@@ -23,6 +23,55 @@ sources import into it. Nothing in the
 upstream tree is edited: the adapter is compiled beside it and shipped on its
 own.
 
+## Install
+
+One script per platform family, both reading the release assets and both
+verifying the published checksum before anything lands on disk.
+
+**Linux and macOS**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/luckzylp/kimi-code-acp/main/scripts/install.sh | sh
+```
+
+**Windows** (PowerShell, no administrator rights)
+
+```powershell
+irm https://raw.githubusercontent.com/luckzylp/kimi-code-acp/main/scripts/install.ps1 | iex
+```
+
+| Platform | Install directory | Why |
+| --- | --- | --- |
+| Linux | `~/.local/bin` (or `$KIMI_ACP_INSTALL_DIR`) | the per-user `bin` directory of the XDG layout, where `uv`, `pipx` and `cargo`-style installers land |
+| macOS | `~/.local/bin` (or `$KIMI_ACP_INSTALL_DIR`) | same convention; a system-wide prefix (`/usr/local/bin`, `/opt/homebrew/bin`) needs root and belongs to a package manager |
+| Windows | `%LOCALAPPDATA%\Programs\kimi-acp` | the per-user Programs directory VS Code, the GitHub CLI user install and most modern Windows CLIs use — no elevation |
+
+Neither directory is added to `PATH` behind your back: the script prints the one
+line that does it for your shell, and stops. Then:
+
+```sh
+kimi-acp --version
+```
+
+Options (the `KIMI_ACP_*` environment variables are the same knobs):
+
+```sh
+sh scripts/install.sh --version 0.38.0     # a specific release (default: latest)
+sh scripts/install.sh --dir ~/bin          # somewhere else
+sh scripts/install.sh --dry-run            # print the plan, change nothing
+```
+
+```powershell
+.\install.ps1 -Version 0.38.0 -Dir "$env:USERPROFILE\bin" -DryRun
+```
+
+The installers fetch `kimi-acp-<target>.zip` plus its `.sha256` from the release,
+reject anything whose digest does not match, unpack the executable, and leave it
+mode 755 on Unix. Every release carries one archive for
+linux/darwin/win32 × x64/arm64; the table of assets is in
+[Installable artifact](#installable-artifact). To uninstall, delete the
+executable.
+
 ## Install into Zed
 
 Zed starts an external agent from a command you configure: **Settings → AI →
@@ -63,10 +112,10 @@ Nothing else is registered: the agent speaks ACP on stdio and the editor
 launches it, so there is no npx cache to populate and no registry package to
 keep in sync.
 
-### Download the native executable
+### Without the installer
 
-Every release attaches one standalone executable per platform, built by CI with
-Node's single executable application support — no Node on `PATH` is needed:
+Every release also publishes the archives directly, for a machine that should
+not run a script:
 
 | Platform | Asset |
 | --- | --- |
@@ -290,7 +339,8 @@ verified end to end.** Present today:
   placeholder
 - **slash commands unlike the TUI**: only goal (status/pause/resume/cancel/create),
   swarm, tower, compact, status, usage, title, undo, tasks, mcp, init, plus
-  session skills — the client's pickers own model/effort/mode, `logout` is the
+  session skills, advertised as `$name` (Codex's spelling) so the menu tells
+  them apart from the product's `/commands` — the client's pickers own model/effort/mode, `logout` is the
   ACP request, and `/help`, `/plugins`, `/add-dir` are internal. Removed
   commands (`/model`, `/effort`, `/plugins`, `/permission`, `/logout`, `/help`,
   `/plan`, `/yolo`, `/auto`) are plain text if typed
@@ -360,6 +410,8 @@ node scripts/smoke.mjs      # ACP handshake + session/new against the real engin
 node scripts/e2e.mjs        # turn, stream, cancel, tool card, shadow terminal
 node scripts/pack.mjs       # publishable tarball, verified by handshake
 node scripts/native.mjs     # standalone executable for this platform
+sh scripts/install.sh --help            # the Linux/macOS installer
+pwsh scripts/install.ps1 -?             # the Windows installer
 ```
 
 Signing in, once the bundle is installed:
@@ -381,7 +433,7 @@ for session, reject, cancel-in-dialog), shadow terminals, declared and
 client-hosted MCP servers, goal control, config options and modes, reload after a rewind, concurrent
 sessions, workspace skills, every
 supported TUI command with normal and failing arguments, and the v2 draft —
-119 cases against a real engine and a fake provider. The expectations come from Zed's client
+120 cases against a real engine and a fake provider. The expectations come from Zed's client
 ([`docs/zed-acp-behavior.md`](docs/zed-acp-behavior.md)), so the suite doubles
 as a record of what the client actually needs.
 
@@ -434,6 +486,8 @@ scripts/workspace.mjs    copy the adapter into the upstream workspace, collect t
 scripts/toolchain.mjs    resolve the pinned node/pnpm
 scripts/pack.mjs         publishable tarball, verified by installing and speaking ACP
 scripts/native.mjs       standalone executable for this platform (Node SEA)
+scripts/install.sh       installer for Linux/macOS (release asset + checksum)
+scripts/install.ps1      installer for Windows (release asset + checksum)
 scripts/smoke.mjs        handshake smoke
 scripts/e2e.mjs          turn, cancel, tool card, shadow terminal end-to-end
 scripts/lib/             ACP stdio client, fake provider, throwaway home

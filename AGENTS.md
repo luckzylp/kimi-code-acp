@@ -26,6 +26,7 @@ node scripts/e2e.mjs          # real agent process per scenario
 node scripts/protocol-suite.mjs [filter]
 node scripts/pack.mjs         # publishable tarball, installed and spoken to
 node scripts/native.mjs       # standalone executable for this platform (Node SEA)
+sh scripts/install.sh --help  # the release installer (Linux/macOS); install.ps1 on Windows
 ```
 
 The adapter depends on **one** ACP SDK: `@agentclientprotocol/sdk@2.12.1` (v1 `unstable`,
