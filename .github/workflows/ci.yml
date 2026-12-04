@@ -175,6 +175,15 @@ jobs:
         env:
           KIMI_ACP_BINARY: ${{ github.workspace }}/build/native/bin/linux-x64/kimi-acp
 
+      # The archive a user downloads must restore the executable bit, which only
+      # a Unix-host central directory provides.
+      - name: Check the archive restores an executable
+        if: runner.os != 'Windows'
+        run: |
+          unzip -q "build/native/artifacts/kimi-acp-${{ matrix.target }}.zip" -d "$RUNNER_TEMP/release"
+          test -x "$RUNNER_TEMP/release/kimi-acp"
+          "$RUNNER_TEMP/release/kimi-acp" --version
+
       - name: Upload the executable
         uses: actions/upload-artifact@v4
         with:

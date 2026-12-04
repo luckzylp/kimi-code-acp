@@ -214,7 +214,9 @@ function writeZip(path, source, name) {
 
   const central = Buffer.alloc(46);
   central.writeUInt32LE(0x02014b50, 0);
-  central.writeUInt16LE(20, 4); // version made by
+  // 3 in the high byte marks the creator as Unix, which is what makes unzip
+  // read the external attributes below as a mode rather than DOS flags.
+  central.writeUInt16LE((3 << 8) | 20, 4); // version made by
   central.writeUInt16LE(20, 6); // version needed
   central.writeUInt16LE(0, 8); // flags
   central.writeUInt16LE(8, 10); // deflate
@@ -228,7 +230,7 @@ function writeZip(path, source, name) {
   central.writeUInt16LE(0, 32); // comment
   central.writeUInt16LE(0, 34); // disk
   central.writeUInt16LE(0, 36); // internal attrs
-  central.writeUInt32LE((0o100755 << 16) >>> 0, 38); // external attrs: regular file, rwxr-xr-x
+  central.writeUInt32LE(((0o100755 << 16) | 0x20) >>> 0, 38); // regular file, rwxr-xr-x, archive bit
   central.writeUInt32LE(0, 42); // local header offset
 
   const end = Buffer.alloc(22);
