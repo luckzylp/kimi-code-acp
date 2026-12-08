@@ -83,3 +83,11 @@ Never weaken an assertion to make a case pass.
   rather than the adapter.
 - The AIR archive/unarchive, native subagent sessions and exact-git-patch diff
   forms are not implemented (see `docs/protocol-coverage.md`).
+- One **advisory** v2 requirement fails against the pinned TCK: `ACP-EXT-202`
+  reports `capabilities.quota` as an unrecognized root key. The check is
+  generated from the spec snapshot the TCK pins (spec `3ea94133`), which predates
+  the quota capability; the SDK's own schema (v1.36.1 / v2.0.0-beta.5) defines
+  `quota` on `AgentCapabilities`, and both suites still report **CONFORMANT**.
+  The finding clears when `scripts/tck.mjs` moves to a TCK revision built from
+  the newer spec — dropping the capability from the v2 handshake meanwhile would
+  hide a method the adapter implements.
