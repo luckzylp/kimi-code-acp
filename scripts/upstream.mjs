@@ -88,7 +88,11 @@ function main() {
 
   if (forced || !installed()) {
     // The pristine tag must install as shipped.
-    runPnpm(toolchain, ['install', '--frozen-lockfile', ...pnpmStoreArgs()], { cwd: upstreamDir });
+    runPnpm(
+      toolchain,
+      ['install', '--frozen-lockfile', '--config.confirm-modules-purge=false', ...pnpmStoreArgs()],
+      { cwd: upstreamDir },
+    );
   } else {
     log('dependencies already installed');
   }

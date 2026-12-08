@@ -45,7 +45,14 @@ export function prepareWorkspaceAdapter({ repoRoot, upstreamDir, toolchain }) {
   // the SDK has to be linked into the copy. The pristine tag's lockfile cannot
   // contain that importer, and pnpm installs frozen by default in CI, so this
   // install has to opt out of that default explicitly.
-  runPnpm(toolchain, ['install', '--no-frozen-lockfile', ...pnpmStoreArgs()], { cwd: upstreamDir });
+  // A re-install can decide the modules directory must be rebuilt; without a
+  // TTY pnpm refuses to remove it and aborts the whole script, so the
+  // confirmation is answered here instead of by whoever ran the build.
+  runPnpm(
+    toolchain,
+    ['install', '--no-frozen-lockfile', '--config.confirm-modules-purge=false', ...pnpmStoreArgs()],
+    { cwd: upstreamDir },
+  );
   return target;
 }
 
