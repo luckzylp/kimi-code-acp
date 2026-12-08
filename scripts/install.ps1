@@ -48,6 +48,21 @@ function Fail([string]$Message) {
     Write-Error "kimi-acp install: $Message" -ErrorAction Stop
 }
 
+# A dropped connection or a TLS reset mid-download is common enough that one
+# attempt is not an install; retry a few times before giving up.
+function Get-Url([string]$Uri, [string]$OutFile) {
+    $attempts = 5
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        try {
+            Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+            return
+        } catch {
+            if ($attempt -eq $attempts) { throw }
+            Start-Sleep -Seconds ([Math]::Min(2 * $attempt, 10))
+        }
+    }
+}
+
 # 1. Platform and architecture, in the names the release assets use.
 $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
 $arch = switch ($architecture) {
@@ -115,9 +130,9 @@ $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("kimi-acp-install-" + [guid]
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     $zip = Join-Path $tmp $archive
-    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+    Get-Url -Uri $url -OutFile $zip
     $sumFile = Join-Path $tmp "$archive.sha256"
-    Invoke-WebRequest -Uri $sumUrl -OutFile $sumFile -UseBasicParsing
+    Get-Url -Uri $sumUrl -OutFile $sumFile
 
     $expected = ((Get-Content -Raw $sumFile).Trim() -split '\s+')[0]
     if (-not $expected) { Fail 'the published checksum is empty' }

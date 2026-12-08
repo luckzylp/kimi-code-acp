@@ -144,11 +144,13 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
+# A dropped connection or a TLS reset mid-download is common enough on the
+# networks this runs on that one attempt is not an install; both fetchers retry.
 fetch() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$1" -o "$2"
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 "$1" -o "$2"
   else
-    wget -qO "$2" "$1"
+    wget -qO "$2" --tries=5 --waitretry=2 --timeout=30 "$1"
   fi
 }
 
