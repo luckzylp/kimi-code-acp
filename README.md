@@ -56,13 +56,13 @@ kimi-acp --version
 Options (the `KIMI_ACP_*` environment variables are the same knobs):
 
 ```sh
-sh scripts/install.sh --version 0.38.2     # a specific release (default: latest)
+sh scripts/install.sh --version 0.39.0     # a specific release (default: latest)
 sh scripts/install.sh --dir ~/bin          # somewhere else
 sh scripts/install.sh --dry-run            # print the plan, change nothing
 ```
 
 ```powershell
-.\install.ps1 -Version 0.38.2 -Dir "$env:USERPROFILE\bin" -DryRun
+.\install.ps1 -Version 0.39.0 -Dir "$env:USERPROFILE\bin" -DryRun
 ```
 
 The installers fetch `kimi-acp-<target>.zip` plus its `.sha256` from the release,
@@ -151,7 +151,7 @@ Two agents can be installed side by side: this adapter, and the official
 answer `/status` differently, which is the quickest way to tell them apart:
 
 ```
-Adapter: kimi-code-acp 0.38.2 (standalone)     # this adapter
+Adapter: kimi-code-acp 0.39.0 (standalone)     # this adapter
 Model: smitai/deepseek-flash
 Thinking: medium
 Permission: manual
@@ -183,7 +183,7 @@ not this one — no configuration of this adapter is involved. Check, in order:
    ```powershell
    & "$env:LOCALAPPDATA\Programs\kimi-acp\kimi-acp.exe" --version
    ```
-   It must print `kimi-acp 0.38.2`; `--help` documents `kimi-acp login`.
+   It must print `kimi-acp 0.39.0`; `--help` documents `kimi-acp login`.
 4. **Pick the agent in the panel** by the name from step 1 (Zed shows one entry
    per `agent_servers` key).
 
@@ -507,7 +507,7 @@ binary with the blob injected, zipped with its digest under
 `build/native/artifacts/`.
 
 Both protocol versions sit behind that one command on the same
-`@agentclientprotocol/sdk@2.12.1`: v1 uses the **unstable** entry — a superset of
+`@agentclientprotocol/sdk@2.13.0`: v1 uses the **unstable** entry — a superset of
 stable that carries prompt suggestions, providers and session fork — and v2
 uses `experimental/v2/unstable`, the draft surface of the same release. The
 2.12 router negotiates both versions on one connection.

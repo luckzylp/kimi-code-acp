@@ -1,10 +1,10 @@
 # ACP protocol coverage
 
 Audit of the adapter against the ACP schemas shipped with
-`@agentclientprotocol/sdk@2.12.1` (v1 uses its `unstable` surface,
-`schema/v1/schema.unstable.json`; v2 uses `experimental/v2/unstable`, the
-`v2.0.0-beta` draft of the same release), as of
-`@moonshot-ai/kimi-code-acp@0.38.2` on `@moonshot-ai/kimi-code@2.9.0`.
+`@agentclientprotocol/sdk@2.13.0` (v1 uses its `unstable` surface,
+`schema/v1/schema.unstable.json` — schema v1.36.1; v2 uses
+`experimental/v2/unstable`, the `v2.0.0-beta.5` draft of the same release), as of
+`@moonshot-ai/kimi-code-acp@0.39.0` on `@moonshot-ai/kimi-code@2.9.1`.
 
 Legend: **implemented** — advertised and handled; **not used** — the client
 capability exists, but this agent intentionally does not use it; **not
@@ -43,6 +43,7 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `_session/list/subscribe` / `unsubscribe` / `changes` (AIR) | implemented | per-cwd subscription; changes on create, rename, delete and turn end; unsubscribe is idempotent |
 | AIR goal payload | implemented | `_meta.jetbrains.air.goal` on `session_info_update` for `_session/goal` set/clear (AIR clients only) |
 | AIR archive/unarchive, native subagent sessions, diff patch | not implemented | the public SDK exposes no archive mutation; native subagent sessions need child-agent event routing; the diff patch needs an exact git patch and the engine reports old/new text only |
+| `quota/status` | not advertised | the ACP 2.13 schema (and the `v2.0.0-beta.5` draft) add a quota snapshot: pools with meters for a 5-hour window, a weekly window, a monthly total and a credit balance. The engine's managed Kimi account exposes exactly that through the SDK (`harness.auth.getManagedUsage()`), so the seam exists — but the pinned TCK (spec `3ea94133`) predates the method, and a capability advertised without a conformance case would ship untested. No `quota` capability is set, so no client calls it, and `-32003` (quota exceeded) is never raised by this adapter |
 | `nes/start`, `nes/suggest`, `nes/close` | not advertised | next-edit suggestions are not a chat agent feature |
 
 ## ACP v2 (experimental draft)
@@ -68,7 +69,7 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 ### v2 draft surface (2.12)
 
 The v2 app is the `experimental/v2/unstable` API of
-`@agentclientprotocol/sdk@2.12.1` (the v2.0.0-beta draft). The 1.3.0-era alias
+`@agentclientprotocol/sdk@2.13.0` (the v2.0.0-beta.5 draft). The 1.3.0-era alias
 and its pre-beta shapes are gone. What that means:
 
 - `session/prompt` is an acceptance receipt with a `messageId`; turn completion
@@ -217,7 +218,7 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 
 ## Error mapping
 
-v1 handlers throw the 2.12.1 SDK's `RequestError`; the pinned v2 app only knows
+v1 handlers throw the 2.13.0 SDK's `RequestError`; the pinned v2 app only knows
 its own class, so the v2 boundary rebuilds the JSON-RPC error from
 `{code, message, data}`. Without that, a failing v2 request (logout,
 providers) surfaced as `-32603 Internal error`.

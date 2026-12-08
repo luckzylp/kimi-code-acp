@@ -29,7 +29,7 @@ node scripts/native.mjs       # standalone executable for this platform (Node SE
 sh scripts/install.sh --help  # the release installer (Linux/macOS); install.ps1 on Windows
 ```
 
-The adapter depends on **one** ACP SDK: `@agentclientprotocol/sdk@2.12.1` (v1 `unstable`,
+The adapter depends on **one** ACP SDK: `@agentclientprotocol/sdk@2.13.0` (v1 `unstable`,
 v2 `experimental/v2/unstable`). Do not add an npm alias for an older SDK.
 
 ## ACP TCK (external conformance suite)
