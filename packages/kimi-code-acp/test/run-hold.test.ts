@@ -691,33 +691,30 @@ describe('a run and the background work its turn started', () => {
     ).toBe(0);
   });
 
-  it('v1 holds the run until the background task result turn ends', async () => {
+  it('v1 settles at the turn while a background task keeps running', async () => {
     const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
-    const command = foregroundCommand();
+    const command = foregroundCommand({ runInBackground: true });
     const state = observe(bridge.prompt('do it') as Promise<string>);
     emit(turnStarted());
     emit(command.started);
     emit(command.taskStarted);
     emit(turnEnded());
-    await sleep(20);
-    // The v1 client derives "generating" from this pending prompt: keep it
-    // open through the wait, so Stop and queue-send stay available.
-    expect(state.reason).toBeUndefined();
-    expect(bridge.isBusy()).toBe(true);
-
-    // The engine's own prompt.completed arrives right after turn.ended; it
-    // must not answer a run that is holding for the task result.
-    emit({ type: 'prompt.completed', agentId: 'main', promptId: 'prompt_1', reason: 'completed' });
-    await sleep(10);
-    expect(state.reason).toBeUndefined();
-
-    emit(command.taskTerminated);
-    emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }));
-    emit(turnPrompt(2, { kind: 'task', taskId: 'call_1' }));
-    emit(turnEnded(2));
     await bridge.flush();
     await sleep(10);
+    // A watcher may never exit. Holding the v1 prompt for it leaves the editor
+    // on Generating with Stop for good, so the run answers with its turn.
     expect(state.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
+
+    // Its result turn, when it does come, is adopted: busy while it runs, and
+    // the answered prompt stays answered.
+    emit(command.taskTerminated);
+    emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }));
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(true);
+    emit(turnEnded(2));
+    await sleep(10);
     expect(bridge.isBusy()).toBe(false);
   });
 
@@ -808,6 +805,8 @@ describe('a run and the background work its turn started', () => {
     emit(turnStarted());
     emit(command.started);
     emit(command.taskStarted);
+    // The task ended with the turn: its result turn is due, so the run waits.
+    emit(command.taskTerminated);
     emit(turnEnded());
     await sleep(10);
     expect(first.reason).toBeUndefined();
@@ -820,22 +819,13 @@ describe('a run and the background work its turn started', () => {
     expect(second.reason).toBeUndefined();
     emit(turnEnded(2));
     await sleep(10);
-    // The old task is still running: the new prompt's own turn is done, but
-    // the session is not, so the v1 prompt stays open for Stop/Queue.
-    expect(second.reason).toBeUndefined();
-    expect(bridge.isBusy()).toBe(true);
-
-    emit(command.taskTerminated);
-    emit(promptSteered('task:call_1:completed'));
-    emit(turnStarted(3, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:call_1:completed'));
-    emit(turnPrompt(3, { kind: 'task', taskId: 'call_1' }, 'task:call_1:completed'));
-    emit(turnEnded(3));
-    await bridge.flush();
-    await sleep(10);
+    // The task's own hold went to the steered prompt; with nothing left to
+    // report, that prompt answers at its turn like any other.
     expect(second.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
   });
 
-  it('v1 cancel during a hold stops the task and settles cancelled', async () => {
+  it('v1 cancel after the turn settled still stops the background task', async () => {
     const { bridge, emit, calls } = bridgeWith({}, { holdForTaskResults: true });
     const command = foregroundCommand();
     const state = observe(bridge.prompt('do it') as Promise<string>);
@@ -843,34 +833,14 @@ describe('a run and the background work its turn started', () => {
     emit(command.started);
     emit(command.taskStarted);
     emit(turnEnded());
+    await sleep(10);
+    // The task keeps running, but it no longer owns the prompt; a cancel still
+    // reaches it, because the session tracks the task, not the run.
+    expect(state.reason).toBe('end_turn');
     bridge.cancel();
     await sleep(10);
-    expect(state.reason).toBe('cancelled');
-    expect(calls.stopped).toEqual(['call_1']);
-  });
-
-  it('v1 holds for a run_in_background task until it reports', async () => {
-    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
-    const command = foregroundCommand({ runInBackground: true });
-    const state = observe(bridge.prompt('do it') as Promise<string>);
-    emit(turnStarted());
-    emit(command.started);
-    emit(command.taskStarted);
-    emit(turnEnded());
-    await sleep(10);
-    // The client asked for this work and can still stop it: keep the v1
-    // composer in Stop/Queue state while the task runs.
-    expect(state.reason).toBeUndefined();
-    expect(bridge.isBusy()).toBe(true);
-
-    emit(command.taskTerminated);
-    emit(promptSteered('task:call_1:completed'));
-    emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:call_1:completed'));
-    emit(turnPrompt(2, { kind: 'task', taskId: 'call_1' }, 'task:call_1:completed'));
-    emit(turnEnded(2));
-    await bridge.flush();
-    await sleep(10);
     expect(state.reason).toBe('end_turn');
+    expect(calls.stopped).toEqual(['call_1']);
   });
 
   it('v1 holds when a task ends in the same tick as the turn', async () => {
@@ -886,6 +856,12 @@ describe('a run and the background work its turn started', () => {
     await sleep(10);
     expect(state.reason).toBeUndefined();
     expect(bridge.isBusy()).toBe(true);
+
+    // The engine's own prompt.completed arrives right after turn.ended; it
+    // must not answer the run that is waiting for the task result.
+    emit({ type: 'prompt.completed', agentId: 'main', promptId: 'prompt_1', reason: 'completed' });
+    await sleep(10);
+    expect(state.reason).toBeUndefined();
 
     emit(promptSteered('task:call_1:completed'));
     emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:call_1:completed'));
@@ -903,13 +879,14 @@ describe('a run and the background work its turn started', () => {
     emit(turnStarted(1));
     emit(first.started);
     emit(first.taskStarted);
+    // Ended with the turn: the run waits for the result turn it is owed.
+    emit(first.taskTerminated);
+    emit(promptSteered('task:call_1:completed'));
     emit(turnEnded(1));
     await sleep(10);
     expect(state.reason).toBeUndefined();
 
     // The first task reports: the engine starts a result turn for it.
-    emit(first.taskTerminated);
-    emit(promptSteered('task:call_1:completed'));
     emit(turnStarted(2, { kind: 'task', taskId: 'call_1', status: 'completed' }, 'task:call_1:completed'));
     emit(turnPrompt(2, { kind: 'task', taskId: 'call_1' }, 'task:call_1:completed'));
     // A second task finishes while that result turn is still running; its

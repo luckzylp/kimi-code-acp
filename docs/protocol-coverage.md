@@ -138,15 +138,17 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 
 - **Run model** (ADR Decision 2): a prompt settles when its engine turn ends
   (2.9 runs a prompt as one turn). A command the engine moved to the background
-  at its timeout keeps running: a v1 client keeps the prompt open until the
-  turn that reports the task's result (it derives Generating/Stop from that
-  pending prompt), while a v2 client settles at the turn end and gets the
-  result as an engine-started turn with one note. A turn the engine starts with
-  no request is adopted as a run, so a prompt sent then is steered and a late
-  Stop still has something to cancel. Only a goal run outlives its turns.
-  Cancel and close stop the session's background tasks even after the prompt
-  settled. Engine-started continuations are separate turns and are introduced
-  by a one-line note.
+  at its timeout (or one the model started in the background) keeps running
+  after the turn; it owes no turn until it ends, so it alone does not keep the
+  prompt open — a dev server would hold it forever. A v1 client keeps the
+  prompt open only for work whose turn is due (a task that already ended, a
+  queued task notice, a child turn, a subagent, a compaction); a v2 client
+  settles at the turn end. Either way the result arrives as an engine-started
+  turn with one note. A turn the engine starts with no request is adopted as a
+  run, so a prompt sent then is steered and a late Stop still has something to
+  cancel. Only a goal run outlives its turns. Cancel and close stop the
+  session's background tasks even after the prompt settled. Engine-started
+  continuations are separate turns and are introduced by a one-line note.
 - **Tool card content**: a command card carries its display terminal and
   nothing else — `content` in a `tool_call_update` **replaces** the collection,
   so a text block sent later (streamed arguments, the result) would take the

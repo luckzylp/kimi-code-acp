@@ -12,6 +12,22 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.41.2] - 2026-12-08
+
+### Fixed
+
+- **A background task that is still running no longer holds the v1 prompt.**
+  Zed derives `Generating` and the Stop button from the pending `session/prompt`,
+  and the run was kept open while any background task was unfinished. A command
+  started for the session's lifetime — `bash scripts/dev.sh`, `run_in_background`
+  with no timeout — never finishes, so the editor stayed on Generating with Stop
+  for the rest of the session, and the only way back to the composer was a cancel
+  that killed the work. The hold now covers only turns the engine still owes (a
+  task that already ended, a queued task notice, a child turn, a subagent, a
+  compaction). A running task keeps streaming, the prompt answers at its own
+  turn, and the task's result turn is adopted and announced when it arrives.
+  Cancel and close still stop the session's tasks.
+
 ## [0.41.1] - 2026-12-08
 
 ### Changed

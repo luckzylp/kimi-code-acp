@@ -137,22 +137,26 @@ Rules:
 4. A background task a turn started keeps running after the turn. How long
    the run stays open depends on what the client can observe:
    - **v1** (Zed): the client derives `Generating`/Stop from its own pending
-     `session/prompt`. If the prompt settled at the turn end, the client would
-     look idle (grey Send, no Stop) while the task and its result turn stream.
-     The run therefore stays open until the turn that reports the task's
-     result; while it waits, a prompt the user sends is steered and takes the
-     next turn, and a cancel stops the task. A task can also finish during a
-     result turn for an earlier task: its completion notice is queued for the
-     next turn, so the run stays open through that turn too. A short grace
-     (`TASK_FOLLOW_UP_GRACE_MS`, or `TASK_NOTICE_GRACE_MS` for a queued notice)
-     settles the run if the next turn never arrives. Deliberate backgrounding
-     (`run_in_background`) is **not** excluded: a task the client can still
-     stop or whose result the model waits for is still unfinished work, and
-     v1 has no other way to show it. The same hold covers child-agent turns,
-     subagents and conversation compaction: v1 has one prompt and one
-     composer, so every kind of unfinished work must keep that prompt open.
-     A watcher that never exits therefore keeps the prompt open until the
-     user cancels.
+     `session/prompt`. If the prompt settled at a turn end that still owes the
+     client a turn, the client would look idle (grey Send, no Stop) while that
+     turn streams, so the run stays open for work whose turn is **due**: a
+     task that already ended (its result turn is next), a task-completed
+     notice queued for the next turn, a child agent's turn, a subagent, or a
+     compaction. While it waits, a prompt the user sends is steered and takes
+     the next turn, and a cancel stops the task. A task can also finish during
+     a result turn for an earlier task: its notice is queued for the next
+     turn, so the run stays open through that turn too. A short grace
+     (`TASK_FOLLOW_UP_GRACE_MS`, or `TASK_NOTICE_GRACE_MS` for a queued
+     notice) settles the run if the next turn never arrives.
+   - **v1, a task that is merely still running** owes no turn yet, so it does
+     **not** hold the prompt — `run_in_background` included. Its result turn
+     only exists once it ends, and a watcher (a dev server, a log tail) may
+     never end: holding for it left Zed on Generating with Stop for the whole
+     session, and the only way back to the composer was a cancel that killed
+     the work. The task keeps streaming, the prompt answers at its turn end,
+     and the result turn is **adopted** when it arrives (rule 5) and announced
+     with the "the agent continued on its own" note. The session still tracks
+     the task, so cancel and close can stop it.
    - **v2**: foreground state is explicit (`state_update`), so the prompt
      settles at the turn end and the result arrives as an engine turn with one
      note (rule 2). The task and tool card keep streaming; the client can send.
@@ -329,7 +333,7 @@ The chain was re-validated on 2026-11-26 against `@moonshot-ai/kimi-code@2.8.1`
 | goal / subagent cards | `node scripts/test.mjs` | unit tests cover card ids, lifecycle status mapping, budget text, subagent states |
 | wire contract | `node scripts/test.mjs` | every v1/v2 update, config option and handshake the adapter emits parses with the ACP SDK's zod schemas |
 | goal extension | `node scripts/e2e.mjs` | `_session/goal set` opens the goal card, `/goal status` reads it, `_session/goal clear` closes it |
-| protocol suite | `node scripts/protocol-suite.mjs` | 121 cases: handshake, lifecycle (new/load/resume/fork/delete/close), prompts, cancel/steering, permission kinds, terminals, declared + hosted MCP (including a failing server), goal, cursors + rewind (including a reload after rewind), concurrent sessions, workspace skills, structured notices, compaction shapes, AIR meta/goal/rename, provider mutations, modes auto/yolo/default via set_mode, thinking option, /tower, logout, the remaining TUI-parity commands (normal + failing), v2 lifecycle/steering/goal and its errors, malformed JSON-RPC frames, custom API keys, session titles (automatic + fallback, first-turn assistant context, cancelled first turn, dedicated model, input cap, image-only freeze, restored freeze, close/user-rename abort), native subagent sessions, AIR session index, long shell command cards, a v1 hold through an auto-backgrounded command's result turn, a prompt steered while that run waits, a prompt queued behind an engine turn that must not answer it |
+| protocol suite | `node scripts/protocol-suite.mjs` | 122 cases: handshake, lifecycle (new/load/resume/fork/delete/close), prompts, cancel/steering, permission kinds, terminals, declared + hosted MCP (including a failing server), goal, cursors + rewind (including a reload after rewind), concurrent sessions, workspace skills, structured notices, compaction shapes, AIR meta/goal/rename, provider mutations, modes auto/yolo/default via set_mode, thinking option, /tower, logout, the remaining TUI-parity commands (normal + failing), v2 lifecycle/steering/goal and its errors, malformed JSON-RPC frames, custom API keys, session titles (automatic + fallback, first-turn assistant context, cancelled first turn, dedicated model, input cap, image-only freeze, restored freeze, close/user-rename abort), native subagent sessions, AIR session index, long shell command cards, an auto-backgrounded command whose prompt settles while the command keeps running and whose result turn is announced, a second prompt sent right after that turn settles, a prompt queued behind an engine turn that must not answer it |
 | protocol cancel | `node scripts/e2e.mjs` | `$/cancel_request` cancels the prompt it names |
 | replay plan | `node scripts/e2e.mjs` | `session/load` restores the plan from the TodoList call in history |
 | install tree | `node scripts/pack.mjs` | the tarball installs into a scratch project with no runtime dependencies, and that copy answers the ACP handshake |

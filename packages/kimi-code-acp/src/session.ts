@@ -205,10 +205,13 @@ export interface SessionBridgeOptions {
   /** The session's working directory, reported for a child that inherits it. */
   readonly cwd?: string;
   /**
-   * v1 only: keep a run open until the turn that reports the background task
-   * its turn started. A v1 client derives "generating" from its pending
-   * prompt, so settling early would leave it idle (grey send, no Stop) while
-   * the agent streams. v2 clients get explicit `state_update`s and do not
+   * v1 only: keep a run open while the engine still owes it a turn — a task
+   * that already ended (its result turn is next), a queued task notice, a
+   * child turn, a subagent or a compaction. A v1 client derives "generating"
+   * from its pending prompt, so settling early would leave it idle (grey send,
+   * no Stop) while that turn streams. A background task that is still running
+   * is deliberately not part of the hold: it owes no turn until it ends, and a
+   * watcher may never end. v2 clients get explicit `state_update`s and do not
    * need the hold; defaults to false and is enabled by the v1 session factory.
    */
   readonly holdForTaskResults?: boolean;
@@ -1309,13 +1312,15 @@ export class SessionBridge {
             return;
           }
           // v1: the client derives "generating" from this pending prompt.
-          // Keep it open until the turn that reports the finished task; the
-          // result turn belongs to the run, so there is no idle gap and no
-          // unowned turn to explain.
+          // Keep it open only while the engine still owes a turn that belongs
+          // to this run — the result turn of a task that just ended, a queued
+          // notice, a child turn. A task still running owes no turn yet (see
+          // `awaitsResultTurn`), so the run settles here and the editor goes
+          // idle instead of showing Stop over a watcher that never exits.
           if (
             this.options.holdForTaskResults === true &&
             !cancelled &&
-            this.sessionWorkActive() &&
+            this.awaitsResultTurn() &&
             !this.hasQueuedRun()
           ) {
             this.deferred = { run, answer };
@@ -1404,7 +1409,7 @@ export class SessionBridge {
         if (
           this.options.holdForTaskResults === true &&
           !('stopReason' in answer && answer.stopReason === 'cancelled') &&
-          this.sessionWorkActive()
+          this.awaitsResultTurn()
         ) {
           this.deferred = { run, answer };
           this.settleWhenTasksDone();
@@ -1547,7 +1552,7 @@ export class SessionBridge {
           run !== undefined &&
           !run.settled &&
           run.goal !== true &&
-          !this.sessionWorkActive() &&
+          !this.awaitsResultTurn() &&
           this.deferred === undefined
         ) {
           this.settle(run, 'end_turn');
@@ -1627,6 +1632,11 @@ export class SessionBridge {
    * A main-agent background task started or ended. These tasks outlive the
    * prompt that started them, so they are tracked for the session, not the run:
    * cancel and close must be able to stop a build that is still going.
+   *
+   * A start is not work the run waits for: it owes no turn until it ends, and
+   * a watcher may never end. A hold that is already open (a task result turn is
+   * due) is left alone — the turn that comes for it cancels the grace timer at
+   * `turn.started`.
    */
   private handleBackgroundTask(event: Event): void {
     const agentId = (event as { readonly agentId?: unknown }).agentId;
@@ -1639,15 +1649,6 @@ export class SessionBridge {
       // Questions and other bookkeeping tasks are answered inside a live turn.
       if (info.kind !== 'process' && info.kind !== 'agent') return;
       this.backgroundTasks.add(taskId);
-      if (this.options.holdForTaskResults !== true) return;
-      const run = this.run;
-      if (run === undefined || run.settled) return;
-      // Every main-agent process/subagent is work the user can still stop or
-      // wait for, whether the model asked for background execution or the
-      // engine moved a timed-out command there. Holding it keeps the v1
-      // composer in Stop/Queue state until its result turn.
-      // New work after a held turn end: the grace timer must not fire.
-      this.cancelDeferredTimer();
       return;
     }
     this.backgroundTasks.delete(taskId);
@@ -1677,14 +1678,21 @@ export class SessionBridge {
   }
 
   /**
-   * Whether anything in the session still counts as work: a background task,
-   * a child agent, a compaction, or a task result the engine has not delivered
-   * in a turn yet. This is the same set upstream's `SessionActivityView`
-   * aggregates; a v1 prompt must stay open while any of it is true.
+   * Whether the engine still owes the session a turn: a task that already
+   * ended (its result turn is next), a task-completed notice queued for the
+   * next turn, a child agent's turn, a subagent, or a compaction.
+   *
+   * A background task that is merely *running* is deliberately not included.
+   * Its result turn only exists once it ends, so there is nothing to wait for
+   * yet — and a watcher (`run_in_background` with no timeout: a dev server, a
+   * log tail) may never end. Holding the v1 prompt for it leaves Zed on
+   * Generating with Stop for good, with no way back to the composer except a
+   * cancel that kills the work. The task keeps streaming and its result turn
+   * is adopted when it arrives, so the client only loses the red Stop while it
+   * runs, never the output.
    */
-  private sessionWorkActive(): boolean {
+  private awaitsResultTurn(): boolean {
     return (
-      this.backgroundTasks.size > 0 ||
       this.activeSubagents.size > 0 ||
       this.activeChildTurns.size > 0 ||
       this.compacting ||
@@ -1703,7 +1711,6 @@ export class SessionBridge {
       return;
     }
     if (
-      this.backgroundTasks.size > 0 ||
       this.activeSubagents.size > 0 ||
       this.activeChildTurns.size > 0 ||
       this.compacting ||
@@ -1724,7 +1731,6 @@ export class SessionBridge {
       if (pending === undefined || pending.run.settled || this.run !== pending.run) return;
       // A turn that started meanwhile owns the end; `turn.ended` settles it.
       if (
-        this.backgroundTasks.size > 0 ||
         this.activeSubagents.size > 0 ||
         this.activeChildTurns.size > 0 ||
         this.compacting ||

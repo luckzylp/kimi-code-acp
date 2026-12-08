@@ -1613,11 +1613,11 @@ test('cancel then a fresh prompt works', async () => {
 });
 
 test('a prompt queued behind an engine turn is not answered by it', async () => {
-  // The user cancels a run whose command the engine moved to the background.
-  // The cancel kills that command, and the engine still owes a turn for its
-  // completion — which runs *before* the prompt the user types at that moment.
-  // That turn's end must not answer the new prompt: the editor would go idle
-  // while the request the user just typed had not started yet.
+  // The user's command is moved to the background, then cancelled. The cancel
+  // kills that command, and the engine still owes a turn for its completion —
+  // which can run *before* the prompt the user types at that moment. That
+  // turn's end must not answer the new prompt: the editor would go idle while
+  // the request the user just typed had not started yet.
   await withAgent(
     {
       script: [
@@ -1641,9 +1641,13 @@ test('a prompt queued behind an engine turn is not answered by it', async () => 
         120_000,
       );
       await waitFor(() => lastText(agent).includes('moved to the background'), 'the backgrounded turn');
+      // A command still running does not hold the prompt: it answers at its
+      // turn end (see the auto-backgrounded cases above).
+      const settled = await first.promise;
+      if (settled.stopReason !== 'end_turn') throw new Error(`first stopReason ${JSON.stringify(settled)}`);
+      // Cancel now: the prompt is answered, but the session still tracks the
+      // task, so the cancel kills it and the engine owes a turn for the kill.
       agent.notify('session/cancel', { sessionId });
-      const cancelled = await first.promise;
-      if (cancelled.stopReason !== 'cancelled') throw new Error(`first stopReason ${JSON.stringify(cancelled)}`);
 
       const second = agent.beginRequest(
         'session/prompt',
@@ -1657,8 +1661,6 @@ test('a prompt queued behind an engine turn is not answered by it', async () => 
       // one its own turn produced — not the engine's notification turn.
       const text = lastText(agent);
       if (!text.includes('NOTIFICATION: the task was killed')) throw new Error(`missing the engine turn: ${text}`);
-      const notes = updates(agent).filter((update) => update.sessionUpdate === 'user_message_chunk');
-      if (notes.length !== 0) throw new Error(`unexpected continuation note: ${JSON.stringify(notes)}`);
     },
   );
 });
@@ -3218,7 +3220,7 @@ test('a subagents-capable client gets subagent_update and the child stream', asy
 });
 
 
-test('an auto-backgrounded command keeps the prompt open until its result turn', async () => {
+test('an auto-backgrounded command settles the prompt and reports in a later turn', async () => {
   await withAgent(
     {
       script: [
@@ -3236,31 +3238,22 @@ test('an auto-backgrounded command keeps the prompt open until its result turn',
       await boot(agent);
       const sessionId = await newSession(agent, workDir);
       // The timeout moves the foreground command to the background instead of
-      // killing it; the engine reports the result in a turn of its own. The
-      // client must stay composing (one live `session/prompt`) until then.
-      const request = agent.beginRequest(
-        'session/prompt',
-        { sessionId, prompt: [{ type: 'text', text: 'run the slow build' }] },
-        120_000,
-      );
-      await waitFor(() => lastText(agent).includes('Moved to the background'), 'the turn-end text');
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
-      if (!agent.pending.has(request.id)) {
-        throw new Error('the prompt settled while the background command was still running');
-      }
-      await waitFor(() => lastText(agent).includes('The command finished'), 'the result turn', 30_000);
-      const result = await request.promise;
+      // killing it. A task that is still running owes no turn yet, so the v1
+      // prompt answers at its own turn end: waiting on it would leave Zed on
+      // Generating with Stop for as long as the command runs.
+      const result = await prompt(agent, sessionId, 'run the slow build', 120_000);
       if (result.stopReason !== 'end_turn') throw new Error(`stopReason ${JSON.stringify(result)}`);
-      // Inside the run the result turn needs no "the agent continued on its
-      // own" note: the client never saw an idle session.
+      // Its result still reaches the client: the engine starts a turn for it,
+      // and the adapter adopts and announces that turn.
+      await waitFor(() => lastText(agent).includes('The command finished'), 'the result turn', 30_000);
       const notes = updates(agent).filter((update) => update.sessionUpdate === 'user_message_chunk');
-      if (notes.length !== 0) throw new Error(`unexpected continuation note: ${JSON.stringify(notes)}`);
+      if (notes.length === 0) throw new Error('the result turn was not announced');
     },
   );
 });
 
 
-test('a prompt steered while a run is held by an auto-backgrounded command settles with its own turn', async () => {
+test('a prompt sent after an auto-backgrounded turn settles runs as its own prompt', async () => {
   await withAgent(
     {
       script: [
@@ -3271,43 +3264,21 @@ test('a prompt steered while a run is held by an auto-backgrounded command settl
           arguments: JSON.stringify({ command: 'sleep 5; echo LATE_DONE', timeout: 1, description: 'slow build' }),
         },
         { kind: 'text', text: 'Moved to the background; waiting for it.' },
-        { kind: 'text', text: 'STEERED_ANSWER' },
+        { kind: 'text', text: 'SECOND_ANSWER' },
         { kind: 'text', text: 'The command finished: LATE_DONE' },
       ],
     },
     async ({ agent, workDir }) => {
       await boot(agent);
       const sessionId = await newSession(agent, workDir);
-      const notes = () => updates(agent).filter((update) => update.sessionUpdate === 'user_message_chunk');
-      const first = agent.beginRequest(
-        'session/prompt',
-        { sessionId, prompt: [{ type: 'text', text: 'run the slow build' }] },
-        120_000,
-      );
-      await waitFor(() => lastText(agent).includes('Moved to the background'), 'the turn-end text');
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
-      if (!agent.pending.has(first.id)) {
-        throw new Error('the prompt settled while the background command was still running');
-      }
-      // The client sends a second prompt while the first is held. The engine
-      // runs it as the next turn at once; that turn's own work ends, but the
-      // command is still running, so the v1 prompt stays open through the
-      // command's result turn. The first prompt settles when the second takes
-      // the session.
-      const second = agent.beginRequest(
-        'session/prompt',
-        { sessionId, prompt: [{ type: 'text', text: 'and also summarise' }] },
-        60_000,
-      );
-      const steered = await second.promise;
-      if (steered.stopReason !== 'end_turn') throw new Error(`steered stopReason ${JSON.stringify(steered)}`);
-      const result = await first.promise;
-      if (result.stopReason !== 'end_turn') throw new Error(`first stopReason ${JSON.stringify(result)}`);
-      if (!lastText(agent).includes('STEERED_ANSWER')) throw new Error('the steered turn did not stream');
-      // The result turn belongs to the second run, so it needs no note.
+      const first = await prompt(agent, sessionId, 'run the slow build', 120_000);
+      if (first.stopReason !== 'end_turn') throw new Error(`first stopReason ${JSON.stringify(first)}`);
+      // The client can send again at once: the run settled with its turn even
+      // though the command it backgrounded is still running.
+      const second = await prompt(agent, sessionId, 'and also summarise', 60_000);
+      if (second.stopReason !== 'end_turn') throw new Error(`second stopReason ${JSON.stringify(second)}`);
+      if (!lastText(agent).includes('SECOND_ANSWER')) throw new Error('the second prompt did not stream');
       await waitFor(() => lastText(agent).includes('The command finished'), 'the result turn', 30_000);
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
-      if (notes().length !== 0) throw new Error(`unexpected continuation note: ${JSON.stringify(notes())}`);
     },
   );
 });
