@@ -254,11 +254,17 @@ jobs:
           pattern: kimi-acp-*
           merge-multiple: true
 
+      # The release body is the tag's CHANGELOG.md section. Generating it from
+      # the commit range instead produces nothing but a "Full Changelog" link,
+      # and a tag without a section fails here rather than publishing empty.
+      - name: Compose the release notes
+        run: node scripts/changelog.mjs --tag "${{ github.ref_name }}" --out build/release-notes.md
+
       - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: build/release-notes.md
           files: |
             build/moonshot-ai-kimi-code-acp-*.tgz
             build/native/artifacts/kimi-acp-*.zip
             build/native/artifacts/kimi-acp-*.zip.sha256
-          generate_release_notes: true

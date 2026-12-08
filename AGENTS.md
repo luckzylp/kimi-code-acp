@@ -64,6 +64,15 @@ TCK checkout.
 
 CI (.github/workflows/ci.yml) runs the same runner in the `tck` job after building the bundle.
 
+## Releases
+
+A tag is a release, and its notes are written by hand. Before tagging, add a
+`## [x.y.z] - <date>` section to `CHANGELOG.md` (Keep a Changelog, newest first,
+`Added` / `Changed` / `Fixed` as needed); `node scripts/changelog.mjs --tag vx.y.z`
+prints it and the `release` job uses it as the release body. The job fails when
+the section is missing — never fall back to the auto-generated commit-range
+notes.
+
 ## Conventions
 
 - Keep stdout for the ACP JSON-RPC stream only; diagnostics go to stderr (`src/log.ts`).

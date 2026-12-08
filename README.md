@@ -5,6 +5,7 @@ built on the upstream SDK at a **pinned tag** — no patches and no fork of thei
 
 Design: [`docs/adr/0001-run-model-and-projection.md`](docs/adr/0001-run-model-and-projection.md).
 Protocol coverage: [`docs/protocol-coverage.md`](docs/protocol-coverage.md).
+Release notes: [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Why not the built-in `acp` mode
 
