@@ -56,13 +56,13 @@ kimi-acp --version
 Options (the `KIMI_ACP_*` environment variables are the same knobs):
 
 ```sh
-sh scripts/install.sh --version 0.40.0     # a specific release (default: latest)
+sh scripts/install.sh --version 0.41.0     # a specific release (default: latest)
 sh scripts/install.sh --dir ~/bin          # somewhere else
 sh scripts/install.sh --dry-run            # print the plan, change nothing
 ```
 
 ```powershell
-.\install.ps1 -Version 0.40.0 -Dir "$env:USERPROFILE\bin" -DryRun
+.\install.ps1 -Version 0.41.0 -Dir "$env:USERPROFILE\bin" -DryRun
 ```
 
 The installers fetch `kimi-acp-<target>.zip` plus its `.sha256` from the release,
@@ -151,7 +151,7 @@ Two agents can be installed side by side: this adapter, and the official
 answer `/status` differently, which is the quickest way to tell them apart:
 
 ```
-Adapter: kimi-code-acp 0.40.0 (standalone)     # this adapter
+Adapter: kimi-code-acp 0.41.0 (standalone)     # this adapter
 Model: smitai/deepseek-flash
 Thinking: medium
 Permission: manual
@@ -183,7 +183,7 @@ not this one — no configuration of this adapter is involved. Check, in order:
    ```powershell
    & "$env:LOCALAPPDATA\Programs\kimi-acp\kimi-acp.exe" --version
    ```
-   It must print `kimi-acp 0.40.0`; `--help` documents `kimi-acp login`.
+   It must print `kimi-acp 0.41.0`; `--help` documents `kimi-acp login`.
 4. **Pick the agent in the panel** by the name from step 1 (Zed shows one entry
    per `agent_servers` key).
 
