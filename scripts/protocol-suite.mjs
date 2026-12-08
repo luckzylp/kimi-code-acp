@@ -1612,6 +1612,57 @@ test('cancel then a fresh prompt works', async () => {
   );
 });
 
+test('a prompt queued behind an engine turn is not answered by it', async () => {
+  // The user cancels a run whose command the engine moved to the background.
+  // The cancel kills that command, and the engine still owes a turn for its
+  // completion — which runs *before* the prompt the user types at that moment.
+  // That turn's end must not answer the new prompt: the editor would go idle
+  // while the request the user just typed had not started yet.
+  await withAgent(
+    {
+      script: [
+        {
+          kind: 'tool',
+          id: 'call_slow',
+          name: 'Bash',
+          arguments: JSON.stringify({ command: 'sleep 30', timeout: 1, description: 'slow build' }),
+        },
+        { kind: 'text', text: 'moved to the background' },
+        { kind: 'text', text: 'NOTIFICATION: the task was killed' },
+        { kind: 'text', text: 'ANSWER: the request the user typed' },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      const first = agent.beginRequest(
+        'session/prompt',
+        { sessionId, prompt: [{ type: 'text', text: 'run the slow build' }] },
+        120_000,
+      );
+      await waitFor(() => lastText(agent).includes('moved to the background'), 'the backgrounded turn');
+      agent.notify('session/cancel', { sessionId });
+      const cancelled = await first.promise;
+      if (cancelled.stopReason !== 'cancelled') throw new Error(`first stopReason ${JSON.stringify(cancelled)}`);
+
+      const second = agent.beginRequest(
+        'session/prompt',
+        { sessionId, prompt: [{ type: 'text', text: 'now the real request' }] },
+        120_000,
+      );
+      await waitFor(() => lastText(agent).includes('the request the user typed'), "the prompt's own turn", 30_000);
+      const response = await second.promise;
+      if (response.stopReason !== 'end_turn') throw new Error(`second stopReason ${JSON.stringify(response)}`);
+      // Both texts reached the client, and the second prompt's answer is the
+      // one its own turn produced — not the engine's notification turn.
+      const text = lastText(agent);
+      if (!text.includes('NOTIFICATION: the task was killed')) throw new Error(`missing the engine turn: ${text}`);
+      const notes = updates(agent).filter((update) => update.sessionUpdate === 'user_message_chunk');
+      if (notes.length !== 0) throw new Error(`unexpected continuation note: ${JSON.stringify(notes)}`);
+    },
+  );
+});
+
 test('/init and /undo answer without crashing', async () => {
   await withAgent({ script: [{ kind: 'text', text: 'generated' }] }, async ({ agent, workDir }) => {
     await boot(agent);

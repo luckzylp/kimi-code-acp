@@ -76,6 +76,8 @@ interface Run {
   firstTurnTextReported?: boolean;
   /** The turn that was already running when this run's prompt was submitted. */
   skipTurnId?: number;
+  /** Whether a turn of this run's own prompt has started (its prompts can queue behind engine turns). */
+  ownTurnSeen?: boolean;
   /**
    * An engine-started turn with no request, adopted so the client sees a live
    * run; its settlement answers nobody.
@@ -93,6 +95,8 @@ interface GoalHold {
 interface TaskHold {
   readonly run: Run;
   readonly answer: TurnAnswer;
+  /** Overrides the grace that `settleWhenTasksDone` would pick. */
+  readonly graceMs?: number;
 }
 
 /**
@@ -109,6 +113,13 @@ const TASK_FOLLOW_UP_GRACE_MS = 1_000;
  * engine starts that turn as soon as the boundary is reached.
  */
 const TASK_NOTICE_GRACE_MS = 30_000;
+
+/**
+ * How long a v1 run waits for its own turn after an engine-started turn (a
+ * killed task's notification) ended in front of it. The engine runs the queued
+ * prompt at the next boundary, so this only covers the scheduling gap.
+ */
+const RUN_TURN_GRACE_MS = 5_000;
 
 /** The `session.meta.updated` patch fields that tell a real title from a placeholder. */
 interface TitlePatch {
@@ -205,6 +216,8 @@ export interface SessionBridgeOptions {
   readonly followUpGraceMs?: number;
   /** Grace for a task-completed notice the engine has not delivered (tests shrink it). */
   readonly taskNoticeGraceMs?: number;
+  /** Grace before the turn a queued prompt gets is expected (tests shrink it). */
+  readonly runTurnGraceMs?: number;
   /**
    * The engine reported a title the user set — including one set by another
    * client. It is final, so automatic title generation must stand down.
@@ -242,6 +255,13 @@ export class SessionBridge {
   private turnActive = false;
   /** The turn currently running, so a late end of it cannot settle a newer run. */
   private activeTurnId: number | undefined;
+  /**
+   * What the running turn says about itself: the prompt id it names and why it
+   * started. A prompt submitted while the engine still owes a turn is queued
+   * behind that turn, so its end must not answer the new run.
+   */
+  private turnPromptId: string | undefined;
+  private turnOriginKind: string | undefined;
   /** Prompt id announced before its `turn.started` arrives. */
   private pendingPromptId: string | undefined;
   /** Engine user-turn index of each user message, for `session/fork` at a cursor. */
@@ -847,7 +867,7 @@ export class SessionBridge {
     const stopping = this.run;
     if (stopping !== undefined && !stopping.settled) stopping.cancelRequested = true;
     // A goal keeps relaunching continuations: cancel means stop it, not just
-    // its current turn (ADR 0001, Decision 2, rule 7).
+    // its current turn (ADR 0001, Decision 2, rule 8).
     if (this.run?.goal === true && !this.run.settled) {
       void this.options.session.pauseGoal().catch((error: unknown) => {
         log.warn('acp: failed to pause the goal', { sessionId: this.sessionId, error: describe(error) });
@@ -946,9 +966,21 @@ export class SessionBridge {
 
   private handleEvent(event: Event): void {
     if (process.env['KIMI_ACP_EVENTS'] === '1') {
+      // Turn ownership is the first thing a triage needs: which prompt a turn
+      // belongs to, and why it ended. Only the ids, never the prompt text.
+      const turn = event as {
+        readonly turnId?: unknown;
+        readonly promptId?: unknown;
+        readonly origin?: { readonly kind?: unknown };
+        readonly reason?: unknown;
+      };
       log.info('acp: engine event', {
         type: event.type,
         agentId: (event as { agentId?: unknown }).agentId,
+        ...(typeof turn.turnId === 'number' ? { turnId: turn.turnId } : {}),
+        ...(typeof turn.promptId === 'string' ? { promptId: turn.promptId } : {}),
+        ...(typeof turn.origin?.kind === 'string' ? { origin: turn.origin.kind } : {}),
+        ...(typeof turn.reason === 'string' ? { reason: turn.reason } : {}),
       });
     }
     // The engine runs subagents in the same session: their lifecycle events
@@ -1002,18 +1034,23 @@ export class SessionBridge {
         this.activeTurnId = event.turnId;
         this.cancelledTurnId = undefined;
         const startedPromptId = (event as { readonly promptId?: unknown }).promptId;
-        if (this.pendingPromptId !== undefined) {
+        const announcedPromptId = this.pendingPromptId;
+        if (announcedPromptId !== undefined) {
           // Only when this turn is the one that prompt announced; a turn with a
           // different prompt id makes the pending one a stale cancellation.
-          if (typeof startedPromptId !== 'string' || startedPromptId === this.pendingPromptId) {
-            this.turnByMessageId.set(this.pendingPromptId, event.turnId);
+          if (typeof startedPromptId !== 'string' || startedPromptId === announcedPromptId) {
+            this.turnByMessageId.set(announcedPromptId, event.turnId);
           }
           this.pendingPromptId = undefined;
         }
         if (typeof startedPromptId === 'string') {
           this.turnByMessageId.set(startedPromptId, event.turnId);
+          this.pendingTaskNotices.delete(startedPromptId);
         }
-        if (typeof startedPromptId === 'string') this.pendingTaskNotices.delete(startedPromptId);
+        this.turnPromptId = typeof startedPromptId === 'string' ? startedPromptId : announcedPromptId;
+        this.turnOriginKind = (event as { readonly origin?: { readonly kind?: unknown } }).origin?.kind as
+          | string
+          | undefined;
         this.taskEndedSinceTurn = false;
         this.turnAssistantText = '';
         // A turn that started after a task ended owns the next stretch of work;
@@ -1172,6 +1209,10 @@ export class SessionBridge {
       }
       case 'turn.ended': {
         this.turnActive = false;
+        const turnPromptId = this.turnPromptId;
+        const turnOriginKind = this.turnOriginKind;
+        this.turnPromptId = undefined;
+        this.turnOriginKind = undefined;
         this.lastTurnId = event.turnId;
         this.toolCalls.settleTurn(
           event.turnId,
@@ -1209,6 +1250,36 @@ export class SessionBridge {
           });
           this.promoteQueued();
           return;
+        }
+        // A turn the engine started for work of its own (a killed task's
+        // notification, a schedule) can run in front of the prompt the client
+        // just submitted: the prompt waits in the engine's queue. Its end must
+        // not answer that prompt, or the editor goes idle while the request the
+        // user typed has not started yet. Hold the run for its own turn, which
+        // the engine runs at this boundary.
+        if (run !== undefined && !run.settled && run.adopted !== true) {
+          const engineStarted = turnOriginKind !== undefined && !USER_PROMPT_ORIGINS.has(turnOriginKind);
+          const otherPrompt =
+            turnPromptId !== undefined && run.promptId !== undefined && turnPromptId !== run.promptId;
+          if (!engineStarted && !otherPrompt) {
+            run.ownTurnSeen = true;
+          } else if (run.ownTurnSeen !== true && this.options.holdForTaskResults === true) {
+            this.turnAssistantText = '';
+            this.deferred = {
+              run,
+              answer: { stopReason: 'end_turn' },
+              graceMs: this.options.runTurnGraceMs ?? RUN_TURN_GRACE_MS,
+            };
+            log.info('acp: run waits for its own turn', {
+              sessionId: this.sessionId,
+              turnId: event.turnId,
+              turnPromptId: turnPromptId ?? null,
+              turnOrigin: turnOriginKind ?? null,
+              runPromptId: run.promptId ?? null,
+            });
+            this.settleWhenTasksDone();
+            return;
+          }
         }
         if (run !== undefined && !run.settled && event.reason === 'completed' && run.firstTurnTextReported !== true) {
           // The first completed turn's answer is the only extra context the
@@ -1635,9 +1706,10 @@ export class SessionBridge {
       return;
     }
     const grace =
-      this.pendingTaskNotices.size > 0 || this.taskEndedSinceTurn
+      hold.graceMs ??
+      (this.pendingTaskNotices.size > 0 || this.taskEndedSinceTurn
         ? this.options.taskNoticeGraceMs ?? TASK_NOTICE_GRACE_MS
-        : this.options.followUpGraceMs ?? TASK_FOLLOW_UP_GRACE_MS;
+        : this.options.followUpGraceMs ?? TASK_FOLLOW_UP_GRACE_MS);
     this.deferredTimer = setTimeout(() => {
       this.deferredTimer = undefined;
       const pending = this.deferred;
@@ -1838,6 +1910,9 @@ export class SessionBridge {
     });
   }
 }
+
+/** Origin kinds that mean the user prompted the turn (skills and plugin commands included). */
+const USER_PROMPT_ORIGINS: ReadonlySet<string> = new Set(['user', 'skill_activation', 'plugin_command']);
 
 /** Whether the engine counts a prompt as an undo anchor (`turnUndo.ts`). */
 function isUndoAnchor(

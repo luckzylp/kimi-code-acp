@@ -734,6 +734,73 @@ describe('a run and the background work its turn started', () => {
     expect(state.reason).toBe('end_turn');
   });
 
+  it('v1 keeps a run open when an engine turn ends in front of its own', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    await sleep(5); // the engine accepted the prompt and named it prompt_1
+    // The user typed the next request while the engine still owed a turn for a
+    // task the previous cancel killed. That turn starts first — and its end
+    // must not answer this prompt, or the editor goes idle while the request
+    // the user typed has not run.
+    emit(turnStarted(1, { kind: 'task', taskId: 'bash_1', status: 'killed' }, 'task:bash_1:killed'));
+    emit(turnEnded(1));
+    await sleep(20);
+    expect(state.reason).toBeUndefined();
+    expect(bridge.isBusy()).toBe(true);
+
+    // Its own turn follows, and settles it.
+    emit(turnStarted(2, { kind: 'user' }, 'prompt_1'));
+    emit(turnEnded(2));
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
+  });
+
+  it('v1 settles if the queued prompt never gets a turn', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true, runTurnGraceMs: 5 });
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    await sleep(5);
+    emit(turnStarted(1, { kind: 'cron_job', jobId: 'j1' }, 'cron:j1'));
+    emit(turnEnded(1));
+    await sleep(30);
+    // Nothing followed: the prompt is answered rather than held forever.
+    expect(state.reason).toBe('end_turn');
+  });
+
+  it('v1 treats a turn naming another prompt as one in front of the run', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    await sleep(5);
+    // No origin to read, but the id names someone else's prompt.
+    emit({ type: 'turn.started', agentId: 'main', turnId: 1, promptId: 'prompt_other' });
+    emit(turnEnded(1));
+    await sleep(20);
+    expect(state.reason).toBeUndefined();
+    emit(turnStarted(2, { kind: 'user' }, 'prompt_1'));
+    emit(turnEnded(2));
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+  });
+
+  it('answers at the turn end when the run already had its own turn', async () => {
+    const { bridge, emit } = bridgeWith({}, { holdForTaskResults: true });
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    await sleep(5);
+    emit(turnStarted(1, { kind: 'user' }, 'prompt_1'));
+    emit(turnEnded(1));
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    // A later engine turn of a finished run is not the run's: it is adopted
+    // (busy while it runs), never a reason to reopen the answered prompt.
+    emit(turnStarted(2, { kind: 'task', taskId: 'bash_1', status: 'completed' }, 'task:bash_1:completed'));
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(true);
+    emit(turnEnded(2));
+    await sleep(10);
+    expect(bridge.isBusy()).toBe(false);
+  });
+
   it('v1 gives the hold to a steered prompt', async () => {
     const { bridge, emit, calls } = bridgeWith({}, { holdForTaskResults: true });
     const command = foregroundCommand();
