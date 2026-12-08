@@ -223,6 +223,11 @@ export interface SessionBridgeOptions {
    * client. It is final, so automatic title generation must stand down.
    */
   readonly onUserTitle?: (() => void) | undefined;
+  /**
+   * A turn finished. The connection uses it to refresh the account's quota: a
+   * model call is what consumes it, so this is when a snapshot can have changed.
+   */
+  readonly onTurnEnded?: (() => void) | undefined;
   readonly send: (notification: SessionNotification) => Promise<void> | void;
 }
 
@@ -1335,6 +1340,7 @@ export class SessionBridge {
           // cancelled prompt's id was still unknown, or adoption was refused).
           log.info('acp: turn without a run', { sessionId: this.sessionId, turnId: event.turnId, reason: event.reason });
           this.promoteQueued();
+          this.options.onTurnEnded?.();
           return;
         }
         // Engine 2.9 runs a prompt as one turn (model steps and tool calls are
@@ -1345,6 +1351,7 @@ export class SessionBridge {
         this.settleAnswer(run, answer);
         // The engine runs a steered message as the turn after this one.
         this.promoteQueued();
+        this.options.onTurnEnded?.();
         return;
       }
       case 'prompt.submitted': {

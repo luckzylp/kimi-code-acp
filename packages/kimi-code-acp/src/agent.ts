@@ -123,6 +123,7 @@ import { listProviders } from './providers';
 import { McpBridge } from './mcp-bridge';
 import { buildPrompt } from './prompt';
 import { quotaPools } from './quota';
+import { QuotaChannel } from './quota-watch';
 import {
   firstTypedPrompt,
   firstUserText,
@@ -233,6 +234,8 @@ export interface AgentState {
   readonly sessions: Map<string, SessionEntry>;
   client: AgentContext | undefined;
   v2Client: V2ClientLike | undefined;
+  /** The connection's quota snapshot and its `quota/status_update` pushes. */
+  quota?: QuotaChannel;
   /** AIR `_session/list` subscriptions by id. */
   readonly listSubscriptions: Map<string, { readonly cwd: string }>;
   /** MCP-over-ACP bridges owned by an ACP session. */
@@ -311,6 +314,8 @@ export function createAgentApp(
 
 function initialize(state: AgentState, params: InitializeRequest): InitializeResponse {
   state.capabilities = readClientCapabilities(params.clientCapabilities);
+  // The quota capability is advertised from here on, and so may its updates be.
+  quotaChannel(state);
   log.info('acp: initialize', {
     version: VERSION,
     protocolVersion: params.protocolVersion,
@@ -363,25 +368,56 @@ export function initializeResponse(capabilities?: ClientCapabilities): Initializ
  * `quota/status`: the managed account's quota as ACP pools (ACP 2.13).
  *
  * The account API is not free and a client may poll the method, so one snapshot
- * is reused for {@link QUOTA_CACHE_MS}; a failed or absent read caches an empty
- * answer too, which keeps a signed-out session from retrying on every call.
+ * is reused; a failed or absent read is remembered as empty too, which keeps a
+ * signed-out session from retrying on every call. The channel also pushes
+ * `quota/status_update` when the account's snapshot changes.
  */
 export async function quotaStatus(state: AgentState): Promise<{ pools: QuotaPool[] }> {
-  const now = Date.now();
-  if (quotaCache !== undefined && now - quotaCache.at < QUOTA_CACHE_MS) {
-    return { pools: quotaCache.pools };
-  }
-  const pools = await readQuota(state);
-  quotaCache = { at: now, pools };
-  return { pools };
+  return { pools: await quotaChannel(state).snapshot() };
 }
 
-/** Reuse window for one quota snapshot. */
-const QUOTA_CACHE_MS = 30_000;
+/**
+ * The connection's quota channel. It is created at `initialize` — the point
+ * after which ACP allows the agent to send `quota/status_update` — so a turn
+ * that ends before the first `quota/status` still refreshes the client.
+ */
+function quotaChannel(state: AgentState): QuotaChannel {
+  state.quota ??= new QuotaChannel({
+    read: async () => {
+      try {
+        return await readQuota(state);
+      } catch (error) {
+        // A custom API key, a signed-out account or an unreachable endpoint.
+        log.info('acp: no managed quota to report', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
+    },
+    send: (pools) => sendQuotaUpdate(state, pools),
+  });
+  return state.quota;
+}
+
+/** One `quota/status_update`: the full snapshot, which replaces the client's. */
+function sendQuotaUpdate(state: AgentState, pools: QuotaPool[]): void {
+  const notification = { pools };
+  const v1 = state.client;
+  const v2 = state.v2Client;
+  if (v1 === undefined && v2 === undefined) return;
+  const sent =
+    v1 === undefined
+      ? v2!.notify('quota/status_update', notification)
+      : v1.notify(methods.client.quota.statusUpdate, notification);
+  void Promise.resolve(sent).catch((error: unknown) => {
+    log.warn('acp: quota/status_update failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+}
+
 /** The account API is a network call; a hung one must not hold the method open. */
 const QUOTA_TIMEOUT_MS = 8_000;
-
-let quotaCache: { readonly at: number; readonly pools: QuotaPool[] } | undefined;
 
 async function readQuota(state: AgentState): Promise<QuotaPool[]> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -395,13 +431,6 @@ async function readQuota(state: AgentState): Promise<QuotaPool[]> {
       }),
     ]);
     return quotaPools(usage);
-  } catch (error) {
-    // A custom API key, a signed-out account or an unreachable endpoint: the
-    // honest answer is that the agent knows no pools.
-    log.info('acp: no managed quota to report', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return [];
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -682,6 +711,8 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
     // the run stays open through the background task's result turn. v2 reports
     // `state_update` instead and keeps the prompt settled.
     holdForTaskResults: v2 === undefined,
+    // A finished turn is the moment the account's quota can have moved.
+    onTurnEnded: () => state.quota?.noteActivity(),
     send: async (notification) => {
       if (client !== undefined) {
         await client.notify(methods.client.session.update, notification);
@@ -1784,6 +1815,8 @@ export async function close(state: AgentState): Promise<void> {
     await entry.bridge.dispose();
   }
   state.sessions.clear();
+  state.quota?.dispose();
+  state.quota = undefined;
   await Promise.all([...state.mcpSessionBridges.values()].flat().map((bridge) => bridge.dispose()));
   state.mcpSessionBridges.clear();
   await state.harness?.close();

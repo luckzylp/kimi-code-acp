@@ -2357,7 +2357,11 @@ test('quota/status answers a snapshot the client can render', async () => {
   // The fake home has a custom API key, so there is no managed account and the
   // honest answer is an empty pool list — the shape a client must handle before
   // it ever sees a populated one (the mapping itself is unit-tested).
-  await withAgent({ script: [] }, async ({ agent }) => {
+  // A turn follows the method call in both runs: `quota/status_update` goes out
+  // after a finished turn, but only when the snapshot changed — an empty one
+  // never does, so a client must not be woken by a push that says nothing new.
+  const pushed = (agent) => agent.notifications.filter((message) => message.method === 'quota/status_update');
+  await withAgent({ script: [{ kind: 'text', text: 'answered' }] }, async ({ agent, workDir }) => {
     const init = await boot(agent);
     const capabilities = init.agentCapabilities ?? {};
     if (capabilities.quota === undefined) throw new Error('initialize did not advertise the quota capability');
@@ -2366,14 +2370,24 @@ test('quota/status answers a snapshot the client can render', async () => {
     if (snapshot.pools.length !== 0) {
       throw new Error(`an unmanaged account reported ${snapshot.pools.length} pool(s)`);
     }
+    const sessionId = await newSession(agent, workDir);
+    await prompt(agent, sessionId, 'hello', 60_000);
+    if (pushed(agent).length !== 0) {
+      throw new Error(`an unchanged snapshot was pushed ${pushed(agent).length} time(s)`);
+    }
   });
-  await withAgent({ script: [] }, async ({ agent }) => {
+  await withAgent({ script: [{ kind: 'text', text: 'answered' }] }, async ({ agent, workDir }) => {
     const init = await boot(agent, { protocolVersion: 2 });
     const capabilities = init.capabilities ?? {};
     if (capabilities.quota === undefined) throw new Error('v2 initialize did not advertise the quota capability');
     const snapshot = await agent.request('quota/status', {}, 30_000);
     if (!Array.isArray(snapshot.pools) || snapshot.pools.length !== 0) {
       throw new Error(`v2 quota/status returned ${JSON.stringify(snapshot)}`);
+    }
+    const sessionId = await newSession(agent, workDir);
+    await prompt(agent, sessionId, 'hello', 60_000);
+    if (pushed(agent).length !== 0) {
+      throw new Error(`v2 pushed an unchanged snapshot ${pushed(agent).length} time(s)`);
     }
   });
 });

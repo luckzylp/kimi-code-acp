@@ -423,7 +423,8 @@ verified end to end.** Present today:
 - **`quota/status`**: the managed Kimi account's plan windows (5-hour, weekly,
   monthly) and booster wallet as ACP quota pools, so an editor can show how
   much of the plan is left; an account with a custom API key answers with an
-  empty snapshot
+  empty snapshot, and a `quota/status_update` follows a turn when the snapshot
+  actually changed — for clients that asked for the quota at least once
 - **permissions**: `session/request_permission` with approve-once /
   approve-for-session / reject, mapped onto the engine's approval handler; the
   dialog is shown after the card for the call, and names the whole command, its
