@@ -254,17 +254,24 @@ jobs:
           pattern: kimi-acp-*
           merge-multiple: true
 
-      # The release body is the tag's CHANGELOG.md section. Generating it from
-      # the commit range instead produces nothing but a "Full Changelog" link,
-      # and a tag without a section fails here rather than publishing empty.
-      - name: Compose the release notes
-        run: node scripts/changelog.mjs --tag "${{ github.ref_name }}" --out build/release-notes.md
-
+      # The release notes are the tag's CHANGELOG.md section, written by hand.
+      # The step fails on a tag without a section, and `gh` writes the body
+      # explicitly so a re-run cannot leave the auto-generated text in place.
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: build/release-notes.md
-          files: |
-            build/moonshot-ai-kimi-code-acp-*.tgz
-            build/native/artifacts/kimi-acp-*.zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          node scripts/changelog.mjs --tag "$TAG" --out "$notes"
+          test -s "$notes" || { echo "release notes are empty"; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file "$notes"
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file "$notes"
+          fi
+          gh release upload "$TAG" --clobber \
+            build/moonshot-ai-kimi-code-acp-*.tgz \
+            build/native/artifacts/kimi-acp-*.zip \
             build/native/artifacts/kimi-acp-*.zip.sha256

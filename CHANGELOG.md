@@ -12,6 +12,16 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.41.1] - 2026-12-08
+
+### Changed
+
+- The release workflow writes the GitHub release notes from `CHANGELOG.md` with
+  `gh release edit --notes-file` and fails when the tag has no section, so a
+  release can no longer carry only the auto-generated "Full Changelog" link. The
+  first attempt through the release action left the generated body in place; the
+  step is now explicit and re-runnable.
+
 ## [0.41.0] - 2026-12-08
 
 The quota snapshot now streams. A client that has asked for the account's quota
