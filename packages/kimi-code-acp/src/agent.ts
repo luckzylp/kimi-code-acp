@@ -51,6 +51,7 @@ import {
   type RequestPermissionResponse,
   type CreateElicitationRequest,
   type CreateElicitationResponse,
+  type QuotaPool,
   methods,
   RequestError,
 } from '@agentclientprotocol/sdk/unstable';
@@ -121,6 +122,7 @@ import { log } from './log';
 import { listProviders } from './providers';
 import { McpBridge } from './mcp-bridge';
 import { buildPrompt } from './prompt';
+import { quotaPools } from './quota';
 import {
   firstTypedPrompt,
   firstUserText,
@@ -282,6 +284,7 @@ export function createAgentApp(
       throw RequestError.invalidParams(undefined, 'provider management is not supported by the kimi engine');
     })
     .onRequest('logout', (context) => logout(state, context.params))
+    .onRequest('quota/status', () => quotaStatus(state))
     .onRequest('session/set_mode', (context) => setMode(state, context.params))
     .onRequest(STEER_METHOD, parseSteerRequest, (context) => steerRequest(state, context.params))
     .onRequest(GOAL_METHOD, parseGoalRequest, (context) => goalRequest(state, context.params))
@@ -332,6 +335,9 @@ export function initializeResponse(capabilities?: ClientCapabilities): Initializ
       mcpCapabilities: { http: true, sse: true },
       // `logout` is callable, as in the official server.
       auth: { logout: {} },
+      // quota/status answers from the managed account's usage; empty for an
+      // account that has none (a custom API key).
+      quota: {},
       // providers/list is served read-only; see providers.ts.
       providers: {},
       // Optional session methods this agent implements, so a client can gate
@@ -351,6 +357,54 @@ export function initializeResponse(capabilities?: ClientCapabilities): Initializ
     // The ACP steering extension: a client may inject into the running turn.
     _meta: { ...STEERING_CAPABILITY, ...air },
   };
+}
+
+/**
+ * `quota/status`: the managed account's quota as ACP pools (ACP 2.13).
+ *
+ * The account API is not free and a client may poll the method, so one snapshot
+ * is reused for {@link QUOTA_CACHE_MS}; a failed or absent read caches an empty
+ * answer too, which keeps a signed-out session from retrying on every call.
+ */
+export async function quotaStatus(state: AgentState): Promise<{ pools: QuotaPool[] }> {
+  const now = Date.now();
+  if (quotaCache !== undefined && now - quotaCache.at < QUOTA_CACHE_MS) {
+    return { pools: quotaCache.pools };
+  }
+  const pools = await readQuota(state);
+  quotaCache = { at: now, pools };
+  return { pools };
+}
+
+/** Reuse window for one quota snapshot. */
+const QUOTA_CACHE_MS = 30_000;
+/** The account API is a network call; a hung one must not hold the method open. */
+const QUOTA_TIMEOUT_MS = 8_000;
+
+let quotaCache: { readonly at: number; readonly pools: QuotaPool[] } | undefined;
+
+async function readQuota(state: AgentState): Promise<QuotaPool[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const harness = await harnessOf(state);
+    const usage = await Promise.race([
+      harness.auth.getManagedUsage(),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), QUOTA_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+    return quotaPools(usage);
+  } catch (error) {
+    // A custom API key, a signed-out account or an unreachable endpoint: the
+    // honest answer is that the agent knows no pools.
+    log.info('acp: no managed quota to report', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export async function harnessOf(state: AgentState): Promise<KimiHarness> {

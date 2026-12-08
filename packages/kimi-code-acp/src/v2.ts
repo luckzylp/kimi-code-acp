@@ -31,6 +31,7 @@ import {
   newSession,
   persistPromptKeys,
   prompt,
+  quotaStatus,
   resumeSession,
   sessionInfo,
   sessionSurface,
@@ -140,6 +141,7 @@ export function createV2App(state: AgentState): { app: v2.AgentApp } {
     })
     .onRequest('auth/login', (context) => guarded(() => authenticate(state, context.params as never)))
     .onRequest('auth/logout', (context) => guarded(() => logout(state, context.params as never)))
+    .onRequest('quota/status', () => guarded(async () => (await quotaStatus(state)) as never))
     .onRequest(STEER_METHOD, parseSteerRequest, (context) =>
       guarded(() => steerRequest(state, context.params)),
     )
@@ -185,6 +187,8 @@ export function initializeResponse(capabilities?: ClientCapabilities): v2.Initia
       // `providers/list` is served read-only; without this flag the method is
       // unadvertised and a client must get -32601.
       providers: {},
+      // quota/status answers from the managed account's usage (ACP 2.13).
+      quota: {},
     },
     // A terminal login method is only legal when the client advertises
     // `capabilities.auth.terminal` (ACP-AUTH-002).

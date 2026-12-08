@@ -43,7 +43,7 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `_session/list/subscribe` / `unsubscribe` / `changes` (AIR) | implemented | per-cwd subscription; changes on create, rename, delete and turn end; unsubscribe is idempotent |
 | AIR goal payload | implemented | `_meta.jetbrains.air.goal` on `session_info_update` for `_session/goal` set/clear (AIR clients only) |
 | AIR archive/unarchive, native subagent sessions, diff patch | not implemented | the public SDK exposes no archive mutation; native subagent sessions need child-agent event routing; the diff patch needs an exact git patch and the engine reports old/new text only |
-| `quota/status` | not advertised | the ACP 2.13 schema (and the `v2.0.0-beta.5` draft) add a quota snapshot: pools with meters for a 5-hour window, a weekly window, a monthly total and a credit balance. The engine's managed Kimi account exposes exactly that through the SDK (`harness.auth.getManagedUsage()`), so the seam exists — but the pinned TCK (spec `3ea94133`) predates the method, and a capability advertised without a conformance case would ship untested. No `quota` capability is set, so no client calls it, and `-32003` (quota exceeded) is never raised by this adapter |
+| `quota/status` | implemented | the ACP 2.13 quota snapshot: pools of meters. The managed Kimi account reports a used ratio for a 5-hour, a weekly and a monthly window (plus a booster wallet with a balance and an optional spend cap), and `src/quota.ts` maps exactly that — an unreported window is left out, never zeroed; 85 % and up is `warning`, 100 % and up is `exceeded`, and a pool is `exhausted` once one of its meters is. An account with no managed quota (a custom API key) answers `pools: []`, which is what the method must return when it knows nothing. The snapshot is cached for 30 s and bounded to 8 s so a polling client cannot hammer the account API; `quota/status_update` is not sent, and `-32003` (quota exceeded) is not raised by this adapter |
 | `nes/start`, `nes/suggest`, `nes/close` | not advertised | next-edit suggestions are not a chat agent feature |
 
 ## ACP v2 (experimental draft)
@@ -59,6 +59,7 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 | `session/prompt`, `session/cancel` | implemented | same run model; `state_update` running → idle around the run |
 | `session/set_config_option` | implemented | model / thinking / mode |
 | `session/set_title` | implemented | `harness.renameSession`; returns the trimmed title and emits `session_info_update` (`session.title` advertised) |
+| `quota/status` | implemented | the same snapshot as v1, from the managed account's usage |
 | `providers/list` | implemented | the engine's configured providers (read-only) |
 | `providers/set`, `providers/disable` | rejected | the engine exposes no safe provider mutation to an agent |
 | `auth/login`, `auth/logout` | implemented | device-code flow / logout |

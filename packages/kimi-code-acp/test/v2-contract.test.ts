@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { readV2Capabilities } from '../src/capabilities';
+import { quotaPools } from '../src/quota';
 import { initializeResponse } from '../src/v2';
 import { stateUpdate, toV2ConfigOptions, toV2Updates } from '../src/v2-updates';
 
@@ -112,6 +113,18 @@ describe('v2 wire contract', () => {
       configOptions: toV2ConfigOptions([v1ConfigOption]),
     }, 'set_config_option');
     expectValid(zod['zPromptResponse'], { messageId: 'message_test' }, 'prompt');
+  });
+
+  it('the quota snapshot matches the v2 schema', () => {
+    expectValid(zod['zQuotaStatusResponse'], { pools: [] }, 'quota/status (no managed account)');
+    const pools = quotaPools({
+      kind: 'ok',
+      quota: {
+        usages: { limit5h: { usedRatio: 0.25 }, monthTotal: { usedRatio: 1.2, resetAt: '2027-01-01T00:00:00Z' } },
+        extraUsage: null,
+      },
+    });
+    expectValid(zod['zQuotaStatusResponse'], { pools }, 'quota/status (managed account)');
   });
 
   it('providers/list response matches the v2 schema', () => {

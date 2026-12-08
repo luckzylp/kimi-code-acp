@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { goalCard, notice, planNotification, subagentCard, subagentUpdate } from '../src/activity';
 import { initializeResponse } from '../src/agent';
+import { quotaPools } from '../src/quota';
 import { readClientCapabilities } from '../src/capabilities';
 import { VERSION } from '../src/version';
 
@@ -133,6 +134,26 @@ describe('v1 wire contract', () => {
       expect.objectContaining({ id: 'login', type: 'terminal' }),
     ]);
     expectValid(zod['zInitializeResponse'], terminal, 'initialize (terminal auth)');
+  });
+
+  it('the quota snapshot matches the v1 schema', () => {
+    const empty = { pools: [] };
+    expectValid(zod['zQuotaStatusResponse'], empty, 'quota/status (no managed account)');
+    const pools = quotaPools({
+      kind: 'ok',
+      quota: {
+        usages: { limit5h: { usedRatio: 0.25 }, limit7d: { usedRatio: 0.9, resetAt: '2026-12-12T00:00:00Z' } },
+        extraUsage: {
+          balanceCents: 1250,
+          totalCents: 5000,
+          monthlyChargeLimitEnabled: true,
+          monthlyChargeLimitCents: 2000,
+          monthlyUsedCents: 500,
+          currency: 'USD',
+        },
+      },
+    });
+    expectValid(zod['zQuotaStatusResponse'], { pools }, 'quota/status (managed account)');
   });
 
   it('providers/list response matches the v1 schema', () => {

@@ -420,6 +420,10 @@ verified end to end.** Present today:
   display terminal from `_meta.terminal_info` and receives
   `_meta.terminal_output` chunks and `_meta.terminal_exit`. No `terminal/*`
   reverse RPC exists, so a dropped client terminal cannot pin a turn
+- **`quota/status`**: the managed Kimi account's plan windows (5-hour, weekly,
+  monthly) and booster wallet as ACP quota pools, so an editor can show how
+  much of the plan is left; an account with a custom API key answers with an
+  empty snapshot
 - **permissions**: `session/request_permission` with approve-once /
   approve-for-session / reject, mapped onto the engine's approval handler; the
   dialog is shown after the card for the call, and names the whole command, its

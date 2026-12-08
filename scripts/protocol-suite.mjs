@@ -2353,6 +2353,31 @@ test('logout either signs out or explains why it cannot', async () => {
   });
 });
 
+test('quota/status answers a snapshot the client can render', async () => {
+  // The fake home has a custom API key, so there is no managed account and the
+  // honest answer is an empty pool list — the shape a client must handle before
+  // it ever sees a populated one (the mapping itself is unit-tested).
+  await withAgent({ script: [] }, async ({ agent }) => {
+    const init = await boot(agent);
+    const capabilities = init.agentCapabilities ?? {};
+    if (capabilities.quota === undefined) throw new Error('initialize did not advertise the quota capability');
+    const snapshot = await agent.request('quota/status', {}, 30_000);
+    if (!Array.isArray(snapshot.pools)) throw new Error(`quota/status returned ${JSON.stringify(snapshot)}`);
+    if (snapshot.pools.length !== 0) {
+      throw new Error(`an unmanaged account reported ${snapshot.pools.length} pool(s)`);
+    }
+  });
+  await withAgent({ script: [] }, async ({ agent }) => {
+    const init = await boot(agent, { protocolVersion: 2 });
+    const capabilities = init.capabilities ?? {};
+    if (capabilities.quota === undefined) throw new Error('v2 initialize did not advertise the quota capability');
+    const snapshot = await agent.request('quota/status', {}, 30_000);
+    if (!Array.isArray(snapshot.pools) || snapshot.pools.length !== 0) {
+      throw new Error(`v2 quota/status returned ${JSON.stringify(snapshot)}`);
+    }
+  });
+});
+
 test('v2 session lifecycle, steering and goal', async () => {
   await withAgent(
     { script: [{ kind: 'text', text: 'v2 answer' }, { kind: 'text', text: 'slow' }, { kind: 'text', text: 'after' }], delayMs: 2_000 },
