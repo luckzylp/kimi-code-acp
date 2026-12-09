@@ -35,7 +35,7 @@
 
 | 方法 | 状态 | 核对要点 |
 |---|---|---|
-| `initialize` | ✅ | 广播 `loadSession`、`promptCapabilities{image,embeddedContext}`、`mcpCapabilities{http,sse}`、`providers{}`、`sessionCapabilities{list,delete,fork,resume,close,title}`、`authMethods[terminal login]`、`_meta.steering`、AIR `_meta.jetbrains.air`。**与 Zed 1.29.3 实际发送的 clientCapabilities 匹配**（fs/terminal/auth.terminal/session.{configOptions,compaction,notices}/elicitation） |
+| `initialize` | ✅ | 广播 `loadSession`、`promptCapabilities{image,embeddedContext}`、`mcpCapabilities{http,sse}`、`providers{}`、`sessionCapabilities{list,delete,fork,resume,close,title,additionalDirectories}`、`authMethods[terminal login]`、`_meta.steering`、AIR `_meta.jetbrains.air`。**与 Zed 1.29.3 实际发送的 clientCapabilities 匹配**（fs/terminal/auth.terminal/session.{configOptions,compaction,notices}/elicitation）；`additionalDirectories` 缺失时 Zed 会拒绝传入多根工作区并显示提示 |
 | `session/new` | ✅ | 支持 cwd、mcpServers（声明式 stdio）、additionalDirectories；返回 configOptions + modes |
 | `session/load` | ✅ | `resumeSession({replayTurnLimit:200})` → `projectReplay` 投影成与 live 一致的更新；剥离 `<system-reminder>`/`<task-notification>`；回放用户消息发游标；发布已存标题 |
 | `session/resume` | ✅ | 不回放；用例验证零回放更新 |
@@ -99,7 +99,7 @@
 | `plan` / `plan_update` | ✅ | TodoList → plan |
 | `plan_removed` | ❌ | TodoList 清空时未发；Zed 会残留旧 plan（P2） |
 | `notice` | ✅ | 声明 `session.notices` 时结构化，否则退化为消息 |
-| `compaction_update` | ✅ | 声明 `session.compaction` 时 in_progress/completed/cancelled/failed |
+| `compaction_update` | ✅ | 声明 `session.compaction` 时 in_progress/completed/cancelled/failed；`/compact` 的 prompt 等压缩结束才返回，客户端 Stop 按钮全程保留 |
 | `compaction_summary_chunk` | ❌ | 未发摘要块；Zed 1.29 用 `compaction_update`，影响小 |
 | `session_info_update` | ✅ | title + updatedAt；AI 短标题（适配器侧调会话模型，引擎生成器仅服务托管 Kimi OAuth） |
 | `cursor_update` | ✅ | 声明 `session.cursors` 时每 prompt 一个 |

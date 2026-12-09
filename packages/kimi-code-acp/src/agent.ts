@@ -346,7 +346,10 @@ export function initializeResponse(capabilities?: ClientCapabilities): Initializ
       // providers/list is served read-only; see providers.ts.
       providers: {},
       // Optional session methods this agent implements, so a client can gate
-      // them: history listing/deletion, fork, resume, close, and titles.
+      // them: history listing/deletion, fork, resume, close, titles, and the
+      // extra workspace roots a multi-root client sends on lifecycle requests.
+      // `additionalDirectories` must be advertised or Zed hides its other
+      // roots and shows the "doesn't support multi-root workspaces" callout.
       sessionCapabilities: {
         list: {},
         delete: {},
@@ -354,6 +357,7 @@ export function initializeResponse(capabilities?: ClientCapabilities): Initializ
         resume: {},
         close: {},
         title: {},
+        additionalDirectories: {},
       },
     },
     // A terminal login method is only legal when the client says it can open
@@ -1452,6 +1456,7 @@ export async function prompt(
       });
     },
     generateTitle: () => generateSessionTitle(state, entry),
+    compact: (instruction?: string) => entry.bridge.compact(instruction),
   };
   let parts: readonly PromptPart[] = built.parts;
   // What the first prompt asks for, in the user's own words: the raw text for
@@ -1496,7 +1501,7 @@ export async function prompt(
           if (armed) finishAutoTitle(state, entry, undefined);
         }
       }
-      if (reply.prompt === undefined) return { stopReason: 'end_turn' };
+      if (reply.prompt === undefined) return { stopReason: reply.stopReason ?? 'end_turn' };
       parts = [{ type: 'text', text: reply.prompt }];
       titlePrompt = reply.prompt;
     } else {

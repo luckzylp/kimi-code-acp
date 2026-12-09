@@ -136,6 +136,15 @@ describe('v1 wire contract', () => {
     expectValid(zod['zInitializeResponse'], terminal, 'initialize (terminal auth)');
   });
 
+  it('advertises the session capabilities the adapter implements', () => {
+    const capabilities = initializeResponse().agentCapabilities?.sessionCapabilities;
+    // Zed passes every workspace root only when this is advertised; without it
+    // it shows the "doesn't support multi-root workspaces" callout.
+    expect(capabilities?.additionalDirectories).toEqual({});
+    expect(capabilities?.list).toEqual({});
+    expect(capabilities?.fork).toEqual({});
+  });
+
   it('the quota snapshot matches the v1 schema', () => {
     const empty = { pools: [] };
     expectValid(zod['zQuotaStatusResponse'], empty, 'quota/status (no managed account)');

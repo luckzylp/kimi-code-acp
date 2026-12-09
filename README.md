@@ -310,7 +310,7 @@ verified end to end.** Present today:
   user sets is final and cancels any generation still in flight. Restored and
   forked sessions keep their stored title and never auto-generate. The engine's
   prompt-derived placeholder is never published. `sessionCapabilities`
-  advertises list/delete/fork/resume/close/title
+  advertises list/delete/fork/resume/close/title and `additionalDirectories`
 - **session surface**: model / thinking / mode config options,
   `session/set_config_option`, `session/set_mode`, skills advertised as slash
   commands, `usage_update` after setup, during a turn, at turn end and after
@@ -327,8 +327,9 @@ verified end to end.** Present today:
   the session's `plan`; goals, subagents and compaction become synthetic cards
   and one-line notices (`src/activity.ts`, unit-tested)
 - **protocol-level cancel**: `$/cancel_request` cancels the request it names,
-  as clients that drop a request expect; `additionalDirectories` is honoured
-  on `session/new`, `load` and `resume`
+  as clients that drop a request expect; `additionalDirectories` is advertised
+  and honoured on `session/new`, `load` and `resume`, so a multi-root client
+  passes every workspace root instead of showing its single-root callout
 - **providers**: `providers/list` on both v1 and v2 reports the engine's
   configured providers; `providers/set|disable` are rejected (the engine has no
   safe live provider-write surface for an agent)
@@ -354,7 +355,8 @@ verified end to end.** Present today:
   `prompt_prediction` experiment (`KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION=1`)
 - **compaction updates**: clients that declare `session.compaction` get
   `compaction_update` in_progress/completed/cancelled/failed updates instead of
-  transcript lines
+  transcript lines; `/compact` answers only when the compaction finishes, so a
+  v1 client keeps its Stop control on screen for the whole run
 - **structured notices**: engine errors, warnings and failed slash commands are
   sent as ACP `notice` updates when the client declares `session.notices`
   (always on v2), and as transcript messages otherwise

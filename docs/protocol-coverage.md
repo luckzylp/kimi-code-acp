@@ -15,7 +15,7 @@ advertised** — the capability flag is never set, so a client does not call it;
 
 | Method | Status | Where |
 | --- | --- | --- |
-| `initialize` | implemented | `src/agent.ts` — protocol v1, `agentInfo`, `loadSession: true`, prompt capabilities (image, embedded context), and the terminal `login` method only when the client advertises `auth.terminal` |
+| `initialize` | implemented | `src/agent.ts` — protocol v1, `agentInfo`, `loadSession: true`, prompt capabilities (image, embedded context), `sessionCapabilities` (list, delete, fork, resume, close, title, `additionalDirectories` for multi-root clients), and the terminal `login` method only when the client advertises `auth.terminal` |
 | `authenticate` | implemented | `src/auth.ts` — device-code flow; unknown method ids are rejected |
 | `logout` | implemented | `src/agent.ts` |
 | `providers/list`, `providers/set`, `providers/disable` | list implemented, mutation rejected | v1 **and** v2 serve `providers/list` from the engine's config; set/disable answer `invalidParams` because the engine exposes no safe live provider write |
@@ -132,7 +132,7 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 | `prompt_suggestions_update` | v1 only | after each turn when the client advertises `session.promptSuggestions` and the engine's `prompt_prediction` experiment is on; the pinned v2 draft's parser does not carry that client capability, so v2 sessions do not announce it (the translator already passes the update through for when the draft moves) |
 | `cursor_update` | implemented | one per user prompt when the client advertises `session.cursors`; live prompts anchor after the previous entity, replayed ones before their message |
 | `notice` | implemented | engine errors/warnings, failed commands and model-retry progress (`turn.step.retrying`: when the next attempt comes, what failed, its status) when the client advertises `session.notices` (always on v2); a transcript message is the fallback |
-| `compaction_update` | implemented | lifecycle updates when the client advertises `session.compaction`; transcript notices otherwise |
+| `compaction_update` | implemented | lifecycle updates when the client advertises `session.compaction`; transcript notices otherwise. A `/compact` prompt is held open until the engine reports completed/cancelled/blocked, so the client's Stop control stays for the whole compaction |
 
 ## Beyond the wire
 

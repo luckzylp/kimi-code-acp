@@ -17,7 +17,7 @@ type Listener = (event: Event) => void;
 
 function fakeSession() {
   const listeners: Listener[] = [];
-  const calls = { cancel: 0, paused: 0, stopped: [] as string[], prompts: 0, steers: [] as Array<string | undefined> };
+  const calls = { cancel: 0, paused: 0, stopped: [] as string[], prompts: 0, steers: [] as Array<string | undefined>, compacts: 0, cancelCompactions: 0 };
   const session = {
     id: 'session_test',
     workDir: '/tmp',
@@ -35,6 +35,14 @@ function fakeSession() {
     },
     cancel: () => {
       calls.cancel += 1;
+      return Promise.resolve();
+    },
+    compact: () => {
+      calls.compacts += 1;
+      return Promise.resolve();
+    },
+    cancelCompaction: () => {
+      calls.cancelCompactions += 1;
       return Promise.resolve();
     },
     pauseGoal: () => {
@@ -945,6 +953,49 @@ describe('a run and the background work its turn started', () => {
     emit({ type: 'compaction.completed', agentId: 'main', result: { compactedCount: 1 } });
     await sleep(20);
     expect(state.reason).toBe('end_turn');
+  });
+
+  it('a /compact prompt stays open until the compaction completes', async () => {
+    const { bridge, emit, notifications, calls } = bridgeWith();
+    const state = observe(bridge.compact());
+    expect(calls.compacts).toBe(1);
+
+    emit({ type: 'compaction.started', agentId: 'main' });
+    await sleep(10);
+    expect(state.reason).toBeUndefined();
+    expect(bridge.isBusy()).toBe(false);
+
+    emit({ type: 'compaction.completed', agentId: 'main', result: { compactedCount: 1 } });
+    await bridge.flush();
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    // The completion notice was written before the prompt answered.
+    const completed = notifications.some((notification) =>
+      JSON.stringify(notification).includes('Compaction completed.'),
+    );
+    expect(completed).toBe(true);
+  });
+
+  it('a cancel answers a waiting /compact prompt as cancelled', async () => {
+    const { bridge, emit, calls } = bridgeWith();
+    const state = observe(bridge.compact('summarize'));
+    emit({ type: 'compaction.started', agentId: 'main' });
+
+    bridge.cancel();
+    await bridge.flush();
+    await sleep(10);
+    expect(state.reason).toBe('cancelled');
+    expect(calls.cancelCompactions).toBe(1);
+  });
+
+  it('a compaction the engine refuses rejects the /compact prompt', async () => {
+    const { bridge } = bridgeWith({
+      compact: () => Promise.reject(new Error('compaction.unable')),
+    });
+    const state = observe(bridge.compact());
+    await bridge.flush();
+    await sleep(10);
+    expect((state.error as Error | undefined)?.message).toBe('compaction.unable');
   });
 
   it('closes an in_progress plan item when the run ends', async () => {

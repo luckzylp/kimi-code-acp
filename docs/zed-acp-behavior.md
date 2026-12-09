@@ -20,6 +20,11 @@ each case exists.
   - `_meta { terminal_output: true, terminal-auth: true }`
 - A response whose `protocolVersion` is below its minimum is rejected; the agent
   must answer the version it will speak.
+- Zed gates multi-root workspaces on
+  `agentCapabilities.sessionCapabilities.additionalDirectories`. Without it, a
+  multi-root project only sends the primary `cwd` and shows the dismissible
+  "This agent doesn't currently support multi-root workspaces" callout; with it,
+  every root rides `session/new`, `session/load` and `session/resume`.
 
 ## Requests the client sends
 
@@ -89,6 +94,15 @@ Two practical consequences the suite checks:
 - a chunk without its expected fields is tolerated but renders as nothing, so
   the adapter always includes `messageId` and text content;
 - an update kind the client does not model must not disturb later updates.
+
+## Compaction
+
+`/compact` is a normal pending `session/prompt` for Zed: the composer shows the
+red Stop control while it is unanswered and the grey send button once it
+resolves. `session.compact()` only *starts* compaction, so answering right away
+drops Zed out of Generating while the engine is still compacting. The adapter
+holds the response until `compaction.completed|cancelled|blocked`; a cancel of
+the prompt also cancels the compaction and answers `cancelled`.
 
 ## Cursors and rewind
 

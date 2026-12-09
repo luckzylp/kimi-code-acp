@@ -13,7 +13,7 @@
  */
 import { isSea } from 'node:sea';
 
-import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable';
+import type { AvailableCommand, StopReason } from '@agentclientprotocol/sdk/unstable';
 import type { KimiHarness, Session as KimiSession } from '@moonshot-ai/kimi-code-sdk';
 
 import { VERSION } from './version';
@@ -27,6 +27,13 @@ export interface CommandRuntime {
   readonly setTitle?: ((title: string) => Promise<void>) | undefined;
   /** Generate a title from the session's own prompt with its model. */
   readonly generateTitle?: (() => Promise<string | undefined>) | undefined;
+  /**
+   * Compact the conversation and resolve when the engine is done. The request
+   * stays open meanwhile: a v1 client derives "generating" and its Stop button
+   * from the pending prompt, so answering at the start would turn the composer
+   * idle while the compaction is still running.
+   */
+  readonly compact: (instruction?: string) => Promise<StopReason>;
 }
 
 export interface CommandReply {
@@ -40,6 +47,11 @@ export interface CommandReply {
    * stays open until the goal stops running.
    */
   readonly goal?: string;
+  /**
+   * How the prompt ended when the command outlived its own reply (a `/compact`
+   * the user stopped). Defaults to `end_turn`.
+   */
+  readonly stopReason?: StopReason;
 }
 
 interface SlashCommandSpec {
@@ -189,8 +201,12 @@ const COMPACT: SlashCommandSpec = {
   argumentHint: '[instruction]',
   run: async (runtime, args) => {
     const instruction = args.trim();
-    await runtime.session.compact(instruction.length === 0 ? {} : { instruction });
-    return { text: 'Compaction requested.' };
+    const stopReason = await runtime.compact(
+      instruction.length === 0 ? undefined : instruction,
+    );
+    // Completion and cancellation are already on the transcript as a
+    // `compaction_update`; a cancelled prompt must answer as cancelled.
+    return stopReason === 'end_turn' ? {} : { stopReason };
   },
 };
 

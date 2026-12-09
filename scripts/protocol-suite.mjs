@@ -163,6 +163,10 @@ test('initialize (v1) advertises the agent surface', async () => {
     if (caps.loadSession !== true) throw new Error('loadSession is not advertised');
     if (caps.promptCapabilities?.image !== true) throw new Error('image prompts are not advertised');
     if (caps.mcpCapabilities?.http !== true) throw new Error('http MCP is not advertised');
+    // Zed reads this before it will pass the other roots of a multi-root workspace.
+    if (caps.sessionCapabilities?.additionalDirectories === undefined) {
+      throw new Error('additionalDirectories is not advertised');
+    }
     const login = (init.authMethods ?? []).find((method) => method.id === 'login');
     if (login === undefined || login.type !== 'terminal') throw new Error('terminal login is not advertised');
   });
@@ -1855,6 +1859,15 @@ test('manual /compact refreshes usage after completion', async () => {
       );
       const before = usages().length;
       await prompt(agent, sessionId, '/compact');
+      // The prompt is answered only after the engine's compaction finishes:
+      // Zed keeps its Stop control on the pending prompt for the whole run.
+      if (
+        !updates(agent).some(
+          (u) => u.sessionUpdate === 'compaction_update' && u.status === 'completed',
+        )
+      ) {
+        throw new Error('/compact answered before the compaction completed');
+      }
       await waitFor(
         () =>
           updates(agent).some(

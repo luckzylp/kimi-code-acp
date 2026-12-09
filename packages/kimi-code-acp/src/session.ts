@@ -100,6 +100,18 @@ interface TaskHold {
 }
 
 /**
+ * A `/compact` prompt waiting for the engine's compaction to finish. The
+ * prompt is answered only at `compaction.completed|cancelled|blocked`, so a v1
+ * client keeps showing Stop instead of going idle when compaction starts.
+ */
+interface CompactionWait {
+  readonly promise: Promise<StopReason>;
+  readonly resolve: (reason: StopReason) => void;
+  readonly reject: (error: unknown) => void;
+  settled: boolean;
+}
+
+/**
  * How long a v1 run waits for the result turn after its last task ended. The
  * engine starts that turn as soon as the task ends; this only covers the
  * scheduling gap, so a dropped notification cannot suspend the prompt forever.
@@ -288,6 +300,8 @@ export class SessionBridge {
   private readonly activeChildTurns = new Set<string>();
   /** A conversation compaction in progress. */
   private compacting = false;
+  /** The `/compact` prompt awaiting that compaction, when one was requested. */
+  private compactionWait: CompactionWait | undefined;
   /** Last usage snapshot sent, so an unchanged refresh is not repeated. */
   private lastUsage: { used: number; size: number } | undefined;
   /** Trailing coalescer for step/tool usage refreshes. */
@@ -720,6 +734,50 @@ export class SessionBridge {
   }
 
   /**
+   * Start a compaction and resolve when the engine reports its outcome.
+   *
+   * `session.compact()` only launches the compaction in the background, so the
+   * `/compact` prompt is held until the engine's lifecycle event arrives (or a
+   * cancel settles it). This keeps the client's Stop control on screen for the
+   * whole compaction instead of only for the moment the request was accepted.
+   */
+  compact(instruction?: string): Promise<StopReason> {
+    if (this.disposed) return Promise.reject(new Error('session is closed'));
+    // A second `/compact` while one is running joins the wait: the engine
+    // treats the extra request as a no-op.
+    if (this.compactionWait !== undefined) return this.compactionWait.promise;
+    let resolve!: (reason: StopReason) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<StopReason>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.compactionWait = { promise, resolve, reject, settled: false };
+    void this.options.session
+      .compact(instruction === undefined || instruction.length === 0 ? {} : { instruction })
+      .catch((error: unknown) =>
+        this.finishCompactionWait(error instanceof Error ? error : new Error(String(error))),
+      );
+    return promise;
+  }
+
+  /**
+   * Retire the `/compact` prompt exactly once, after the updates already queued
+   * (the completion notice) have been written, so a client cannot see the
+   * prompt answered before the compaction result.
+   */
+  private finishCompactionWait(outcome: StopReason | Error): void {
+    const wait = this.compactionWait;
+    if (wait === undefined || wait.settled) return;
+    wait.settled = true;
+    this.compactionWait = undefined;
+    void this.outbox.drain().then(() => {
+      if (outcome instanceof Error) wait.reject(outcome);
+      else wait.resolve(outcome);
+    });
+  }
+
+  /**
    * Push `usage_update` from the engine's live context counters.
    *
    * Reads are coalesced: one is in flight at a time, and a step/tool refresh
@@ -872,6 +930,9 @@ export class SessionBridge {
    */
   cancel(): void {
     this.notifyCancel();
+    // A `/compact` waiting for its lifecycle event must stop the compaction
+    // itself: `session.cancel()` cancels turns, not the background summarizer.
+    const compactionWaiting = this.compactionWait !== undefined;
     const stopping = this.run;
     if (stopping !== undefined && !stopping.settled) stopping.cancelRequested = true;
     // A goal keeps relaunching continuations: cancel means stop it, not just
@@ -884,6 +945,11 @@ export class SessionBridge {
     void this.options.session.cancel().catch((error: unknown) => {
       log.warn('acp: cancel failed', { sessionId: this.sessionId, error: describe(error) });
     });
+    if (compactionWaiting) {
+      void this.options.session.cancelCompaction().catch((error: unknown) => {
+        log.warn('acp: compaction cancel failed', { sessionId: this.sessionId, error: describe(error) });
+      });
+    }
     // Session-level, because a prompt settles at its turn end while the
     // command it backgrounded keeps running. Cancel must still stop it; the
     // run-level set covers a v1 hold that still owns the prompt.
@@ -893,6 +959,7 @@ export class SessionBridge {
     this.activeSubagents.clear();
     this.activeChildTurns.clear();
     this.compacting = false;
+    this.finishCompactionWait('cancelled');
     const deferred = this.deferred;
     this.deferred = undefined;
     this.cancelDeferredTimer();
@@ -958,6 +1025,7 @@ export class SessionBridge {
     this.activeSubagents.clear();
     this.activeChildTurns.clear();
     this.compacting = false;
+    this.finishCompactionWait('cancelled');
     this.deferred = undefined;
     this.cancelDeferredTimer();
     this.cancelUsageTimer();
@@ -1487,9 +1555,11 @@ export class SessionBridge {
           void this.outbox.push(
             compactionUpdate(this.options.sessionId, this.compactionId, 'completed', lines.join('\n')),
           );
+          this.finishCompactionWait('end_turn');
           return;
         }
         void this.outbox.push(notice(this.options.sessionId, lines.join('\n')));
+        this.finishCompactionWait('end_turn');
         return;
       }
       case 'compaction.cancelled': {
@@ -1500,10 +1570,12 @@ export class SessionBridge {
             compactionUpdate(this.options.sessionId, this.compactionId, 'cancelled'),
           );
           this.compactionId = undefined;
+          this.finishCompactionWait('cancelled');
           return;
         }
         void this.outbox.push(notice(this.options.sessionId, 'Compaction cancelled.'));
         void this.emitUsage({ force: true });
+        this.finishCompactionWait('cancelled');
         return;
       }
       case 'compaction.blocked': {
@@ -1516,10 +1588,12 @@ export class SessionBridge {
             compactionUpdate(this.options.sessionId, this.compactionId, 'failed', blocked),
           );
           this.compactionId = undefined;
+          this.finishCompactionWait('end_turn');
           return;
         }
         void this.outbox.push(notice(this.options.sessionId, blocked));
         void this.emitUsage({ force: true });
+        this.finishCompactionWait('end_turn');
         return;
       }
       case 'error': {

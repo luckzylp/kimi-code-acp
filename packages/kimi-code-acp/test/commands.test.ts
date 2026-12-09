@@ -113,3 +113,35 @@ describe('hidden commands', () => {
     });
   });
 });
+
+describe('/compact', () => {
+  it('returns only after the engine finishes compacting', async () => {
+    let finished = false;
+    const runtime = {
+      sessionId: 's',
+      session: {},
+      harness: {},
+      compact: async (instruction) => {
+        await Promise.resolve();
+        finished = true;
+        expect(instruction).toBe('summarize');
+        return 'end_turn';
+      },
+    } as never;
+    const reply = await runBuiltinCommand('compact', 'summarize', runtime);
+    expect(finished).toBe(true);
+    expect(reply).toEqual({});
+  });
+
+  it('answers a cancelled compaction as cancelled', async () => {
+    const runtime = {
+      sessionId: 's',
+      session: {},
+      harness: {},
+      compact: async () => 'cancelled',
+    } as never;
+    await expect(runBuiltinCommand('compact', '', runtime)).resolves.toEqual({
+      stopReason: 'cancelled',
+    });
+  });
+});

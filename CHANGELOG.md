@@ -12,6 +12,21 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Multi-root workspaces in Zed.** The v1 `initialize` response now advertises
+  `sessionCapabilities.additionalDirectories`. Zed gates its other workspace
+  roots on that flag, so without it a multi-root project sent only the primary
+  `cwd` and showed the "This agent doesn't currently support multi-root
+  workspaces" callout. The adapter already honoured the field on `session/new`,
+  `session/load` and `session/resume`; now the client is allowed to send it.
+- **`/compact` keeps the prompt open until compaction finishes.** The command
+  used to answer as soon as the engine accepted the request, which turned
+  Zed's Stop control back into the grey send button while compaction was still
+  running. The prompt now settles on `compaction.completed` (or
+  `cancelled`/blocked), so the client stays in Generating for the whole run; a
+  cancel stops the compaction and answers `cancelled`.
+
 ## [0.41.2] - 2026-12-08
 
 ### Fixed
