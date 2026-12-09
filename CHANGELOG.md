@@ -12,6 +12,8 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.41.3] - 2026-12-09
+
 ### Fixed
 
 - **Multi-root workspaces in Zed.** The v1 `initialize` response now advertises
