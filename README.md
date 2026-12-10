@@ -515,10 +515,12 @@ binary with the blob injected, zipped with its digest under
 `build/native/artifacts/`.
 
 Both protocol versions sit behind that one command on the same
-`@agentclientprotocol/sdk@2.13.0`: v1 uses the **unstable** entry — a superset of
+`@agentclientprotocol/sdk@2.13.2`: v1 uses the **unstable** entry — a superset of
 stable that carries prompt suggestions, providers and session fork — and v2
 uses `experimental/v2/unstable`, the draft surface of the same release. The
-2.12 router negotiates both versions on one connection.
+2.13 router negotiates both versions on one connection, and a repeated
+`initialize` may move the connection to the other version until another request
+has been sent.
 
 A warm pnpm store cuts a cold install from tens of minutes to seconds:
 

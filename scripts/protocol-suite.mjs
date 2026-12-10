@@ -184,6 +184,133 @@ test('initialize answers the latest supported version for a newer client', async
   });
 });
 
+// The 2.13.1 router negotiates a repeated `initialize` across its versions:
+// until another request succeeds, a client may send `initialize` again for a
+// version it can use, and the connection moves to that app.
+
+test('a client on v2 falls back to v1 with a repeated initialize', async () => {
+  await withAgent({ script: [{ kind: 'text', text: 'v1 again' }] }, async ({ agent, workDir }) => {
+    const first = await boot(agent, { protocolVersion: 2 });
+    if (first.protocolVersion !== 2) throw new Error(`first initialize answered ${first.protocolVersion}`);
+    const again = await agent.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: zedCapabilities(),
+    });
+    if (again.protocolVersion !== 1) throw new Error(`repeated initialize answered ${again.protocolVersion}`);
+    if (again.agentInfo?.name === undefined) throw new Error('the v1 handshake carried no agentInfo');
+    const sessionId = await newSession(agent, workDir);
+    const response = await prompt(agent, sessionId, 'hello again');
+    if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+    if (!lastText(agent).includes('v1 again')) throw new Error('no answer after the fallback');
+  });
+});
+
+test('a client on v1 moves to v2 with a repeated initialize', async () => {
+  await withAgent({ script: [{ kind: 'text', text: 'v2 now' }] }, async ({ agent, workDir }) => {
+    await boot(agent);
+    const again = await agent.request('initialize', {
+      protocolVersion: 2,
+      info: { name: 'zed-suite', version: '1.29.3' },
+      capabilities: zedCapabilities(),
+    });
+    if (again.protocolVersion !== 2) throw new Error(`repeated initialize answered ${again.protocolVersion}`);
+    if (again.info?.name === undefined) throw new Error('the v2 handshake carried no info');
+    const created = await agent.request('session/new', { cwd: workDir });
+    const response = await agent.request(
+      'session/prompt',
+      { sessionId: created.sessionId, prompt: [{ type: 'text', text: 'hello v2' }] },
+      60_000,
+    );
+    if (response.stopReason !== undefined || typeof response.messageId !== 'string') {
+      throw new Error(`the prompt answered in the v1 vocabulary: ${JSON.stringify(response)}`);
+    }
+    await waitFor(
+      () => updates(agent).some((update) => update.sessionUpdate === 'state_update' && update.state === 'idle'),
+      'the v2 idle state',
+      30_000,
+    );
+    if (!lastText(agent).includes('v2 now')) throw new Error('no answer after the move');
+  });
+});
+
+test('an unsupported protocol version is -32022 and the handshake in effect stays', async () => {
+  await withAgent({ script: [{ kind: 'text', text: 'still here' }] }, async ({ agent, workDir }) => {
+    const expectUnsupported = async () => {
+      try {
+        await agent.request('initialize', { protocolVersion: 0, clientCapabilities: zedCapabilities() }, 10_000);
+      } catch (error) {
+        if (error.code !== -32022) throw new Error(`expected -32022, got ${error.message}`);
+        if (JSON.stringify(error.data?.supported) !== '[1,2]') {
+          throw new Error(`supported ${JSON.stringify(error.data)}`);
+        }
+        return;
+      }
+      throw new Error('protocolVersion 0 was accepted');
+    };
+    // Before any handshake the refusal keeps the connection open for a retry.
+    await expectUnsupported();
+    await boot(agent);
+    // As a repeat it is still negotiated, and leaves the v1 handshake in effect.
+    await expectUnsupported();
+    const sessionId = await newSession(agent, workDir);
+    const response = await prompt(agent, sessionId, 'hello');
+    if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+    if (!lastText(agent).includes('still here')) throw new Error('no answer after the refusal');
+  });
+});
+
+test("a late initialize in the other version's shape leaves a v1 connection as it is", async () => {
+  await withAgent(
+    { script: [{ kind: 'text', text: 'one' }, { kind: 'text', text: 'two' }] },
+    async ({ agent, workDir }) => {
+      const capabilities = zedCapabilities();
+      capabilities.session.cursors = {};
+      await boot(agent, { capabilities });
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'first question');
+      // After another request the router stops negotiating and forwards a
+      // repeat unchanged: this one asks for v2 in the v2 shape, which has no
+      // `clientCapabilities`, and the v1 app answers it with its own handshake.
+      const late = await agent.request('initialize', {
+        protocolVersion: 2,
+        info: { name: 'zed-suite', version: '1.29.3' },
+        capabilities: zedCapabilities(),
+      });
+      if (late.protocolVersion !== 1) throw new Error(`the v1 connection answered ${late.protocolVersion}`);
+      await prompt(agent, sessionId, 'second question');
+      // The capabilities the first handshake declared still apply.
+      await waitFor(
+        () => updates(agent).some((update) => update.sessionUpdate === 'cursor_update'),
+        'the cursor the first handshake asked for',
+        5_000,
+      );
+    },
+  );
+});
+
+test('a late initialize is refused on a v2 connection and the session keeps working', async () => {
+  await withAgent({ script: [{ kind: 'text', text: 'still v2' }] }, async ({ agent, workDir }) => {
+    await boot(agent, { protocolVersion: 2 });
+    const sessionId = await newSession(agent, workDir);
+    await expectReject(
+      agent.request('initialize', { protocolVersion: 1, clientCapabilities: zedCapabilities() }, 10_000),
+      'a late initialize on v2',
+    );
+    const response = await agent.request(
+      'session/prompt',
+      { sessionId, prompt: [{ type: 'text', text: 'hello v2' }] },
+      60_000,
+    );
+    if (typeof response.messageId !== 'string') throw new Error('the connection no longer speaks v2');
+    await waitFor(
+      () => updates(agent).some((update) => update.sessionUpdate === 'state_update' && update.state === 'idle'),
+      'the v2 idle state',
+      30_000,
+    );
+    if (!lastText(agent).includes('still v2')) throw new Error('no answer after the refusal');
+  });
+});
+
 test('unknown methods are rejected, not ignored', async () => {
   await withAgent({ script: [] }, async ({ agent }) => {
     await boot(agent);

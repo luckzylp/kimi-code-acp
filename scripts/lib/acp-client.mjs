@@ -51,8 +51,14 @@ export class AcpChild {
       const waiter = message.id === undefined ? undefined : this.pending.get(message.id);
       if (waiter === undefined) continue;
       this.pending.delete(message.id);
-      if (message.error) waiter.reject(new Error(`${message.error.code}: ${message.error.message}`));
-      else waiter.resolve(message.result);
+      if (message.error) {
+        const error = new Error(`${message.error.code}: ${message.error.message}`);
+        // The code and data a case wants to assert on (`-32022` carries the
+        // versions the agent does support).
+        error.code = message.error.code;
+        error.data = message.error.data;
+        waiter.reject(error);
+      } else waiter.resolve(message.result);
     }
   }
 

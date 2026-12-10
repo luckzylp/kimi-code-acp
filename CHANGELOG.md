@@ -12,6 +12,41 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-10
+
+### Changed
+
+- Pinned `@moonshot-ai/kimi-code@2.10.0` (SDK `0.26.0`, engine `agent-core-v2`
+  0.8.0) and `@agentclientprotocol/sdk@2.13.2`. The ACP schema is unchanged
+  from 2.13.0 (v1.36.1 / the v2.0.0-beta.5 draft); 2.13.1 and 2.13.2 fix the
+  router and the v2 wire shapes.
+- **A repeated `initialize` may now move the connection between v1 and v2.**
+  Since 2.13.1 the router negotiates a repeat across its versions until
+  another request has been sent, so a client that opened v2 can fall back to v1
+  on the same connection (and vice versa). A session created after the move
+  writes through the route that is actually live, resolved per update instead
+  of captured when the session was registered; the app also drops a client when
+  its connection closes, so a retired route cannot be written to.
+- The v1 app answers a repeated `initialize` that declares no
+  `clientCapabilities` (the v2 shape) without replacing what the first
+  handshake established — it used to reset every capability to "unsupported",
+  which silently disabled e.g. rewind cursors on that connection.
+
+### Fixed
+
+- **Rewind cursors came back with engine 2.10.** 2.10 forwards
+  `prompt.submitted` to the SDK host (2.9 dropped it), so a user prompt is
+  reported once when the engine accepts it and again as `turn.prompt` when its
+  turn begins. Recording the first report as the undo anchor made the second
+  look like a duplicate: no `cursor_update` was announced, so `_session/rewind`
+  and `session/fork` at a cursor had nothing to point at. The submission is no
+  longer an anchor (a prompt may still be queued, or be aborted before its turn
+  starts); `turn.prompt` remains the one, as before.
+- The protocol suite's repeated-`initialize` cases now assert the router's
+  contract instead of assuming one handshake per connection: `-32022` with
+  `supported: [1, 2]`, a late v1 repeat answered in place, and a late v2 repeat
+  refused with `-32600` while the session keeps working.
+
 ## [0.41.3] - 2026-12-09
 
 ### Fixed

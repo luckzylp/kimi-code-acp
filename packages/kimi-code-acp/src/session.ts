@@ -1428,14 +1428,12 @@ export class SessionBridge {
         return;
       }
       case 'prompt.submitted': {
-        // Only a prompt the user typed gets a rewind cursor.
-        const origin = event.origin as { readonly kind?: string } | undefined;
-        if ((origin === undefined || origin.kind === 'user') && typeof event.userMessageId === 'string') {
-          this.trackUserMessage(event.userMessageId, { announce: false });
-          if (this.activeTurnId !== undefined) {
-            this.turnByMessageId.set(event.userMessageId, this.activeTurnId);
-          }
-        }
+        // Engine 2.10 forwards this event (2.9 dropped it): the engine has
+        // accepted a prompt, which may still be queued behind a running turn
+        // or be aborted before its turn starts. That is no rewind anchor — a
+        // prompt without a turn leaves nothing for `undoHistory` to drop — and
+        // recording its id here would suppress the cursor `turn.prompt`
+        // announces for the same id when the turn that owns it begins.
         return;
       }
       case 'prompt.steered': {

@@ -1,10 +1,10 @@
 # ACP protocol coverage
 
 Audit of the adapter against the ACP schemas shipped with
-`@agentclientprotocol/sdk@2.13.0` (v1 uses its `unstable` surface,
+`@agentclientprotocol/sdk@2.13.2` (v1 uses its `unstable` surface,
 `schema/v1/schema.unstable.json` — schema v1.36.1; v2 uses
 `experimental/v2/unstable`, the `v2.0.0-beta.5` draft of the same release), as of
-`@moonshot-ai/kimi-code-acp@0.41.3` on `@moonshot-ai/kimi-code@2.9.1`.
+`@moonshot-ai/kimi-code-acp@0.42.0` on `@moonshot-ai/kimi-code@2.10.0`.
 
 Legend: **implemented** — advertised and handled; **not used** — the client
 capability exists, but this agent intentionally does not use it; **not
@@ -15,7 +15,7 @@ advertised** — the capability flag is never set, so a client does not call it;
 
 | Method | Status | Where |
 | --- | --- | --- |
-| `initialize` | implemented | `src/agent.ts` — protocol v1, `agentInfo`, `loadSession: true`, prompt capabilities (image, embedded context), `sessionCapabilities` (list, delete, fork, resume, close, title, `additionalDirectories` for multi-root clients), and the terminal `login` method only when the client advertises `auth.terminal` |
+| `initialize` | implemented | `src/agent.ts` and `src/v2.ts` — protocol v1 or v2, `agentInfo`/`info`, `loadSession: true`, prompt capabilities (image, embedded context), `sessionCapabilities` (list, delete, fork, resume, close, title, `additionalDirectories` for multi-root clients), and the terminal `login` method only when the client advertises `auth.terminal`. A repeated `initialize` (ACP 2.13) is served too: before any other request it may move the connection between v1 and v2, and afterwards a v1 route answers it in place (capabilities it does not declare stay as the first handshake set them) while a v2 route refuses it with `-32600`; a version neither serves is `-32022` with `supported: [1, 2]` and leaves the negotiated one in effect |
 | `authenticate` | implemented | `src/auth.ts` — device-code flow; unknown method ids are rejected |
 | `logout` | implemented | `src/agent.ts` |
 | `providers/list`, `providers/set`, `providers/disable` | list implemented, mutation rejected | v1 **and** v2 serve `providers/list` from the engine's config; set/disable answer `invalidParams` because the engine exposes no safe live provider write |
@@ -68,10 +68,10 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 | `nes/*`, `document/*` | not advertised / ignored | editor features a chat agent does not use |
 | updates | translated | message chunks, `tool_call_update`, `terminal_update`, `terminal_output_chunk`, `plan_update`, commands (v2 `type: "command"` entries), config/info/usage passthrough, `state_update` from the run model; unknown kinds dropped |
 
-### v2 draft surface (2.12)
+### v2 draft surface (2.13)
 
 The v2 app is the `experimental/v2/unstable` API of
-`@agentclientprotocol/sdk@2.13.0` (the v2.0.0-beta.5 draft). The 1.3.0-era alias
+`@agentclientprotocol/sdk@2.13.2` (the v2.0.0-beta.5 draft). The 1.3.0-era alias
 and its pre-beta shapes are gone. What that means:
 
 - `session/prompt` is an acceptance receipt with a `messageId`; turn completion
@@ -222,7 +222,7 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 
 ## Error mapping
 
-v1 handlers throw the 2.13.0 SDK's `RequestError`; the pinned v2 app only knows
+v1 handlers throw the 2.13.2 SDK's `RequestError`; the pinned v2 app only knows
 its own class, so the v2 boundary rebuilds the JSON-RPC error from
 `{code, message, data}`. Without that, a failing v2 request (logout,
 providers) surfaced as `-32603 Internal error`.

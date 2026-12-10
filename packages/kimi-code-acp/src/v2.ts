@@ -39,6 +39,7 @@ import {
   setTitleRequest,
   steerRequest,
   type AgentState,
+  type V2ClientLike,
 } from './agent';
 import { LOGIN_METHOD_ID } from './auth';
 import { GOAL_METHOD, parseGoalRequest } from './goal-extension';
@@ -104,15 +105,23 @@ export function createV2App(state: AgentState): { app: v2.AgentApp } {
   const app = v2
     .agent({ name: AGENT_NAME })
     .onConnect((connection) => {
-      mcp.context = connection.client;
-      state.v2Client = {
-        notify: (method, params) => connection.client.notify(method as never, params as never),
+      const client = connection.client;
+      const view: V2ClientLike = {
+        notify: (method, params) => client.notify(method as never, params as never),
         request: <Response>(
           method: string,
           params: unknown,
           options?: { cancellationSignal?: AbortSignal; stopWaitingOnCancel?: boolean },
-        ) => connection.client.request<Response>(method as never, params as never, options as never),
+        ) => client.request<Response>(method as never, params as never, options as never),
       };
+      mcp.context = client;
+      state.v2Client = view;
+      // The router retires this route when a repeated `initialize` moves the
+      // connection back to v1; nothing may keep talking to it afterwards.
+      void connection.closed?.finally(() => {
+        if (mcp.context === client) mcp.context = undefined;
+        if (state.v2Client === view) state.v2Client = undefined;
+      });
     })
     .onRequest('initialize', (context) => initialize(state, context.params))
     .onRequest('session/new', (context) => guarded(() => newSessionV2(state, context.params, mcp)))
@@ -161,6 +170,7 @@ export function createV2App(state: AgentState): { app: v2.AgentApp } {
 }
 
 function initialize(state: AgentState, params: v2.InitializeRequest): v2.InitializeResponse {
+  state.protocol = 2;
   state.capabilities = readV2Capabilities(params.capabilities);
   log.info('acp: initialize v2', {
     protocolVersion: params.protocolVersion,

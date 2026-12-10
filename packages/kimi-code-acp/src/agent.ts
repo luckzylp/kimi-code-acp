@@ -234,6 +234,13 @@ export interface AgentState {
   readonly sessions: Map<string, SessionEntry>;
   client: AgentContext | undefined;
   v2Client: V2ClientLike | undefined;
+  /**
+   * The protocol version the connection is routed to. A repeated `initialize`
+   * can move an ACP 2.13 connection between v1 and v2, and a session created
+   * after the move must write in the vocabulary of the route it is on — the
+   * initialize handler of that app sets it before the client sees anything.
+   */
+  protocol: 1 | 2;
   /** The connection's quota snapshot and its `quota/status_update` pushes. */
   quota?: QuotaChannel;
   /** AIR `_session/list` subscriptions by id. */
@@ -253,6 +260,7 @@ export function createAgentState(): AgentState {
     sessions: new Map(),
     client: undefined,
     v2Client: undefined,
+    protocol: 1,
     mcpSessionBridges: new Map(),
     v2PromptKeys: new Map(),
     deletedSessions: new Set(),
@@ -266,7 +274,14 @@ export function createAgentApp(
 
   const app = agent({ name: AGENT_NAME })
     .onConnect((connection) => {
-      state.client = connection.client;
+      const client = connection.client;
+      state.client = client;
+      // The router retires this route when a repeated `initialize` moves the
+      // connection to the other protocol version. Sessions resolve whichever
+      // client is live when they send, so a closed one must not linger here.
+      void connection.closed?.finally(() => {
+        if (state.client === client) state.client = undefined;
+      });
     })
     .onRequest('initialize', (context) => initialize(state, context.params))
     .onRequest('session/new', (context) => newSession(state, context.params))
@@ -313,7 +328,14 @@ export function createAgentApp(
 }
 
 function initialize(state: AgentState, params: InitializeRequest): InitializeResponse {
-  state.capabilities = readClientCapabilities(params.clientCapabilities);
+  state.protocol = 1;
+  // `initialize` may be sent again, and a repeat that arrives after another
+  // request reaches this app as the client wrote it — in the v2 shape when it
+  // asks for v2, which has no `clientCapabilities`. Only a request that
+  // declares them replaces what the first handshake established.
+  if (params.clientCapabilities !== undefined) {
+    state.capabilities = readClientCapabilities(params.clientCapabilities);
+  }
   // The quota capability is advertised from here on, and so may its updates be.
   quotaChannel(state);
   log.info('acp: initialize', {
@@ -564,7 +586,7 @@ export async function newSession(state: AgentState, params: NewSessionRequest): 
     model,
     // v1 holds a run through a background task's result turn, so the client
     // keeps Stop/queue; v2 reports foreground state explicitly.
-    holdForTaskResults: state.v2Client === undefined,
+    holdForTaskResults: state.protocol !== 2,
   });
   void notifyListChange(state, session.id);
   scheduleSurfaceUpdates(entry);
@@ -675,9 +697,8 @@ async function attachClientMcpServers(
 
 /** Bind one engine session to the ACP session id and its handlers. */
 async function registerSession(state: AgentState, session: KimiSession): Promise<SessionEntry> {
-  const client = state.client;
-  const v2 = state.v2Client;
-  if (client === undefined && v2 === undefined) {
+  const v2 = state.protocol === 2;
+  if (state.client === undefined && state.v2Client === undefined) {
     throw RequestError.internalError(undefined, 'ACP connection is not bound');
   }
   state.deletedSessions.delete(session.id);
@@ -702,11 +723,11 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
     },
     // v2 renders terminals natively, so a v2 session always mirrors command
     // output even though the client never sent v1's terminal capability.
-    shadowTerminals: state.capabilities.terminalOutput || v2 !== undefined,
+    shadowTerminals: state.capabilities.terminalOutput || v2,
     terminalOutputDelta: state.capabilities.terminalOutputDelta,
     promptSuggestions: state.capabilities.promptSuggestions,
     cursors: state.capabilities.cursors,
-    notices: state.capabilities.notices || v2 !== undefined,
+    notices: state.capabilities.notices || v2,
     compaction: state.capabilities.compaction,
     air: state.capabilities.air,
     subagents: state.capabilities.subagents,
@@ -714,18 +735,25 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
     // A v1 client (Zed) derives generating state from its pending prompt, so
     // the run stays open through the background task's result turn. v2 reports
     // `state_update` instead and keeps the prompt settled.
-    holdForTaskResults: v2 === undefined,
+    holdForTaskResults: !v2,
     // A finished turn is the moment the account's quota can have moved.
     onTurnEnded: () => state.quota?.noteActivity(),
+    // Resolved per update, not captured: a repeated `initialize` can move the
+    // connection to the other protocol version, and the session created after
+    // that switch must write to the route that is actually live.
     send: async (notification) => {
-      if (client !== undefined) {
-        await client.notify(methods.client.session.update, notification);
+      if (state.protocol === 2) {
+        const liveV2 = state.v2Client;
+        if (liveV2 === undefined) return;
+        // ACP v2: translate the v1 update vocabulary into v2 updates.
+        for (const update of toV2Updates(notification)) {
+          await liveV2.notify('session/update', { sessionId: notification.sessionId, update });
+        }
         return;
       }
-      // ACP v2: translate the v1 update vocabulary into v2 updates.
-      for (const update of toV2Updates(notification)) {
-        await v2?.notify('session/update', { sessionId: notification.sessionId, update });
-      }
+      const live = state.client;
+      if (live === undefined) return;
+      await live.notify(methods.client.session.update, notification);
     },
   });
   wireApprovals(state, bridge, session);
