@@ -12,6 +12,8 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-14
+
 ### Added
 
 - `session/rewind` (ACP 1.25) drops the history from a session cursor on,
