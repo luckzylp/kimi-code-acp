@@ -31,7 +31,7 @@ node scripts/protocol-suite.mjs 'v2'
 The cases are grouped in `scripts/protocol-suite.mjs` by area (handshake,
 session lifecycle, prompt, permissions, terminals, MCP, goal, cursors/rewind,
 notices/compaction, AIR extensions, config/modes, commands, v2, transport
-robustness). Current count: **127 cases**.
+robustness). Current count: **130 cases**.
 
 Expected values are derived from the ACP v1/v2 schemas (the emitted payloads
 are parsed with the SDK's zod schemas in the contract tests) and from Zed
@@ -86,8 +86,13 @@ Never weaken an assertion to make a case pass.
 - One **advisory** v2 requirement fails against the pinned TCK: `ACP-EXT-202`
   reports `capabilities.quota` as an unrecognized root key. The check is
   generated from the spec snapshot the TCK pins (spec `3ea94133`), which predates
-  the quota capability; the SDK's own schema (v1.36.1 / v2.0.0-beta.5) defines
+  the quota capability; the SDK's own schema (v1.38.0 / v2.0.0-beta.7) defines
   `quota` on `AgentCapabilities`, and both suites still report **CONFORMANT**.
   The finding clears when `scripts/tck.mjs` moves to a TCK revision built from
   the newer spec — dropping the capability from the v2 handshake meanwhile would
   hide a method the adapter implements.
+- `session/rewind` and `session_rewound` (ACP 1.25) are not in the pinned TCK
+  either, for the same reason: spec `3ea94133` predates them. They are covered
+  by the in-repo protocol suite (`rewind` group) and by the v1/v2 contract
+  tests, which parse the emitted payloads with the SDK's own zod schemas. Keep
+  those cases in step with the method until the TCK pin moves.

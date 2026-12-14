@@ -23,6 +23,8 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `session/load` | implemented | resume + replay in `src/replay.ts`; a session this process still holds is reloaded from its journal, and a session that cannot be replayed says so (notice + error log) instead of answering an empty history; `mcpServers` are connected before the resumed session starts |
 | `session/resume` | implemented | bind without replay; `mcpServers` honoured
 | `session/fork` | implemented | `harness.forkSession`; `mcpServers` honoured; a valid `cursorId` forks at the turn before that user message (`turnIndex`), and a cursor with no forkable turn boundary is rejected with `-32602` instead of falling back to a whole-session fork |
+| `session/rewind` | implemented | `session/rewind` (ACP 1.25): drops the user message a cursor names and everything after it; a running turn is cancelled first (as `session/cancel` does) and the rewind waits for it to stop, then `session_rewound` is sent **before** the response, which carries nothing else; an unannounced `cursorId` is `-32602`; served on v1 and v2 |
+| `_session/rewind` (AIR extension) | implemented | the same cut with AIR's older contract: `{rewound:false,reason:'busy'}` instead of cancelling a running turn, and a `{rewound:true}` response instead of `session_rewound` |
 | `session/list` | implemented | `harness.listSessions`; it never paginates, so any `cursor` is unissued and rejected with `-32602` |
 | `session/delete` | implemented | `harness.deleteSession`; deleting a session that is already gone succeeds silently |
 | `session/close` | implemented | disposes the bridge and releases the engine session, so a later `session/load` resumes from disk and replays its history |
@@ -35,7 +37,6 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `_session/steering` (extension) | implemented | answers `injected` for a running turn (the engine queues the message as the next turn); `startedNewTurn` when idle; `promptRequired` opt-in; advertised via `initialize._meta.steering` |
 | prompt while busy | implemented | queued behind the running turn (FIFO, one run per request); each response settles with its own turn's stop reason; a cancel settles the queued prompts as `cancelled` |
 | `_session/goal` (AIR extension) | implemented | `set` creates/replaces the engine goal, `clear` cancels it and closes the goal card; served on v1 and v2 |
-| `_session/rewind` (AIR extension) | implemented | drops the user message a cursor names and everything after it (`undoHistory` per dropped turn); `{rewound:false,reason:'busy'}` mid-run; unknown cursors are rejected |
 | `_session/rename` (AIR extension) | implemented | renames through `harness.renameSession`; the title update is emitted and `session/list` reflects it |
 | `session/set_title` | implemented | the ACP title request; returns the trimmed title and emits `session_info_update` (also advertised as `sessionCapabilities.title`) |
 | `session_info_update` | implemented | title + `updatedAt` on title changes (the zero-token fallback, the generated answer, user renames), and the stored title after `session/load`; the engine's prompt-derived placeholder is dropped |
@@ -131,7 +132,8 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 | `session_info_update` | implemented | generated/fallback/user titles and `updatedAt`; the engine's prompt-derived placeholder is filtered |
 | `usage_update` | implemented | after setup, during a turn (throttled on model steps and tool results), at turn end, after compaction, and on configuration changes; an unchanged snapshot is not repeated |
 | `prompt_suggestions_update` | v1 only | after each turn when the client advertises `session.promptSuggestions` and the engine's `prompt_prediction` experiment is on; the pinned v2 draft's parser does not carry that client capability, so v2 sessions do not announce it (the translator already passes the update through for when the draft moves) |
-| `cursor_update` | implemented | one per user prompt when the client advertises `session.cursors`; live prompts anchor after the previous entity, replayed ones before their message |
+| `cursor_update` | implemented | one per user prompt when the client advertises `session.cursors` (v1 and v2); live prompts anchor after the previous entity, replayed ones before their message; `capabilities.fork` always, `capabilities.rewind` only for a client that also declares `session.rewind` |
+| `session_rewound` | implemented | after `session/rewind`, before its response, to a client that declares `session.rewind`; names the cursor and invalidates it and every cursor anchored past it |
 | `notice` | implemented | engine errors/warnings, failed commands and model-retry progress (`turn.step.retrying`: when the next attempt comes, what failed, its status) when the client advertises `session.notices` (always on v2); a transcript message is the fallback |
 | `compaction_update` | implemented | lifecycle updates when the client advertises `session.compaction`; transcript notices otherwise. A `/compact` prompt is held open until the engine reports completed/cancelled/blocked, so the client's Stop control stays for the whole compaction |
 

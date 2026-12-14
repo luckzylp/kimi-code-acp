@@ -114,6 +114,39 @@ describe('hidden commands', () => {
   });
 });
 
+describe('/status', () => {
+  const statusRuntime = (protocol: 1 | 2) =>
+    ({
+      sessionId: 's',
+      session: {
+        getStatus: async () => ({
+          model: 'fake',
+          thinkingEffort: 'medium',
+          permission: 'auto',
+          planMode: false,
+          swarmMode: false,
+          contextTokens: 10,
+          maxContextTokens: 100,
+        }),
+      },
+      harness: {},
+      protocol,
+    }) as never;
+
+  it('reports which ACP version the connection serves', async () => {
+    const one = await runBuiltinCommand('status', '', statusRuntime(1));
+    expect(one?.text).toContain('Protocol: ACP v1');
+    const two = await runBuiltinCommand('status', '', statusRuntime(2));
+    expect(two?.text).toContain('Protocol: ACP v2 (draft)');
+  });
+
+  it('keeps naming the adapter and the session status', async () => {
+    const reply = await runBuiltinCommand('status', '', statusRuntime(1));
+    expect(reply?.text).toContain('Adapter: kimi-code-acp');
+    expect(reply?.text).toContain('Context: 10 / 100 tokens (10%)');
+  });
+});
+
 describe('/compact', () => {
   it('returns only after the engine finishes compacting', async () => {
     let finished = false;

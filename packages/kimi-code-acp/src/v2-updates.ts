@@ -156,6 +156,11 @@ export function toV2Updates(notification: SessionNotification): V2Update[] {
     case 'prompt_suggestions_update':
     case 'session_info_update':
     case 'usage_update':
+    // Cursors and their rewind have the same shape in both versions, so a
+    // client that declares `session.cursors` / `session.rewind` sees them as
+    // they were built for v1.
+    case 'cursor_update':
+    case 'session_rewound':
       return [{ sessionUpdate: update['sessionUpdate'], ...rest(update) }];
     default:
       return [];

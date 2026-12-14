@@ -12,6 +12,33 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+### Added
+
+- `session/rewind` (ACP 1.25) drops the history from a session cursor on,
+  served on v1 and v2. A running turn is cancelled first, as `session/cancel`
+  does, and the rewind waits for it to stop before it undoes the turns; the cut
+  is then reported with `session_rewound` **before** the response, so the client
+  drops the same history the engine did. A cursor the agent never announced is
+  `-32602`. AIR's `_session/rewind` keeps its older contract: it answers
+  `{rewound:false,reason:'busy'}` instead of cancelling, and `{rewound:true}`
+  instead of sending the update.
+- Cursors reach v2: a v2 client that declares `session.cursors` now gets
+  `cursor_update` (and `session_rewound` when it also declares `session.rewind`)
+  instead of having them dropped by the v1 → v2 translation.
+- `/status` reports the ACP version the connection serves: `Protocol: ACP v1`,
+  or `Protocol: ACP v2 (draft)` for a client on the experimental draft.
+
+### Changed
+
+- The ACP SDK is pinned to `2.15.0` (schema v1.38.0 / v2.0.0-beta.7): session
+  titles are stable in it, `quota` pools may carry a `url`, v2's
+  `usage_update` `used`/`size` became patch fields, and `-32004 Overloaded`
+  joins the error codes.
+- A `cursor_update` advertises `capabilities.rewind` only to a client that
+  declared the `session.rewind` client capability, as the schema requires;
+  `capabilities.fork` is still advertised unconditionally, since a cursor with
+  no forkable turn boundary is rejected at `session/fork`.
+
 ## [0.43.0] - 2026-12-14
 
 ### Added

@@ -31,7 +31,7 @@ node scripts/native.mjs       # standalone executable for this platform (Node SE
 sh scripts/install.sh --help  # the release installer (Linux/macOS); install.ps1 on Windows
 ```
 
-The adapter depends on **one** ACP SDK: `@agentclientprotocol/sdk@2.13.2` (v1 `unstable`,
+The adapter depends on **one** ACP SDK: `@agentclientprotocol/sdk@2.15.0` (v1 `unstable`,
 v2 `experimental/v2/unstable`). Do not add an npm alias for an older SDK. The same
 router serves both on one connection, and since 2.13.1 a repeated `initialize` may move the
 connection to the other version until another request is sent — never cache a route's client.

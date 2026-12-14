@@ -1937,7 +1937,12 @@ test('cursors are announced and rewind drops the turn', async () => {
         if (!['before', 'after'].includes(cursor.anchor.position)) {
           throw new Error(`unexpected cursor position: ${cursor.anchor.position}`);
         }
-        if (cursor.capabilities?.rewind === undefined) throw new Error('cursor does not announce rewind');
+        if (cursor.capabilities?.fork === undefined) throw new Error('cursor does not announce fork');
+        // ACP 1.25: `rewind` may only be advertised to a client that declared
+        // `session.rewind`, and this one did not.
+        if (cursor.capabilities?.rewind !== undefined) {
+          throw new Error('cursor announces rewind without the client declaring session.rewind');
+        }
       }
 
       const rewound = await agent.request('_session/rewind', {
@@ -1956,6 +1961,99 @@ test('cursors are announced and rewind drops the turn', async () => {
         agent.request('_session/rewind', { sessionId, cursorId: 'before:no-such-message' }),
         'an unknown cursor',
       );
+    },
+  );
+});
+
+test('session/rewind reports the rewind and drops the turn', async () => {
+  await withAgent(
+    {
+      script: [
+        { kind: 'text', text: 'first answer' },
+        { kind: 'text', text: 'second answer' },
+        { kind: 'text', text: 'third answer' },
+      ],
+    },
+    async ({ agent, provider, workDir }) => {
+      const capabilities = zedCapabilities();
+      capabilities.session.cursors = {};
+      capabilities.session.rewind = {};
+      await boot(agent, { capabilities });
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'first question');
+      await prompt(agent, sessionId, 'second question');
+
+      const cursor = updates(agent).find((update) => update.sessionUpdate === 'cursor_update');
+      if (cursor === undefined) throw new Error('no rewind cursor was announced');
+      // The client declared `session.rewind`, so the cursor may offer it.
+      if (cursor.capabilities?.rewind === undefined) {
+        throw new Error('cursor announces no rewind for a client that declared session.rewind');
+      }
+
+      const rewound = await agent.request('session/rewind', { sessionId, cursorId: cursor.cursorId });
+      if (JSON.stringify(rewound) !== '{}') {
+        throw new Error(`session/rewind answered ${JSON.stringify(rewound)}`);
+      }
+      // The update is what tells the client which history to drop, so it must
+      // have arrived before the response that reports the rewind.
+      const reported = updates(agent).filter((update) => update.sessionUpdate === 'session_rewound');
+      if (reported.length !== 1) throw new Error(`session_rewound arrived ${reported.length} times`);
+      if (reported[0].cursorId !== cursor.cursorId) {
+        throw new Error(`session_rewound names ${reported[0].cursorId}, not ${cursor.cursorId}`);
+      }
+
+      await prompt(agent, sessionId, 'third question');
+      const body = provider.requests.at(-1)?.body ?? '';
+      if (!body.includes('third question')) throw new Error('the new prompt did not reach the model');
+      if (body.includes('second question')) throw new Error('the rewound message is still in the context');
+      if (body.includes('second answer')) throw new Error('the rewound answer is still in the context');
+
+      await expectReject(
+        agent.request('session/rewind', { sessionId, cursorId: 'before:no-such-message' }),
+        'an unknown cursor',
+      );
+    },
+  );
+});
+
+test('session/rewind cancels the running turn before it rewinds', async () => {
+  await withAgent(
+    {
+      script: [
+        { kind: 'text', text: 'first answer' },
+        { kind: 'text', text: 'second answer' },
+      ],
+      delayMs: 20_000,
+    },
+    async ({ agent, workDir }) => {
+      const capabilities = zedCapabilities();
+      capabilities.session.cursors = {};
+      capabilities.session.rewind = {};
+      await boot(agent, { capabilities });
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'first question', 60_000);
+      const running = agent.request(
+        'session/prompt',
+        { sessionId, prompt: [{ type: 'text', text: 'second question' }] },
+        60_000,
+      );
+      await waitFor(
+        () => updates(agent).some((update) => update.sessionUpdate === 'cursor_update'),
+        'a cursor for the second prompt',
+      );
+      const cursor = updates(agent).find((update) => update.sessionUpdate === 'cursor_update');
+      if (cursor === undefined) throw new Error('no cursor for the second message');
+
+      // The second turn is still streaming: the method cancels it instead of
+      // refusing the rewind the way AIR's extension does.
+      await agent.request('session/rewind', { sessionId, cursorId: cursor.cursorId }, 30_000);
+      const settled = await running;
+      if (settled.stopReason !== 'cancelled') {
+        throw new Error(`the running turn settled ${JSON.stringify(settled)}`);
+      }
+      if (!updates(agent).some((update) => update.sessionUpdate === 'session_rewound')) {
+        throw new Error('no session_rewound after a busy rewind');
+      }
     },
   );
 });
@@ -2349,6 +2447,31 @@ test('session/resume binds without replaying history', async () => {
     rmSync(homeDir, { recursive: true, force: true });
     rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test('/status names the ACP version the connection serves', async () => {
+  // Two connections: a repeated `initialize` only moves a connection that has
+  // served nothing else yet, so each version gets its own agent.
+  await withAgent({ script: [] }, async ({ agent, workDir }) => {
+    await boot(agent);
+    const sessionId = await newSession(agent, workDir);
+    const one = await runCommand(agent, sessionId, '/status');
+    if (!/Protocol: ACP v1/.test(one.text)) throw new Error(`/status on v1: ${one.text}`);
+  });
+
+  await withAgent({ script: [] }, async ({ agent, workDir }) => {
+    await boot(agent, { protocolVersion: 2 });
+    const created = await agent.request('session/new', { cwd: workDir });
+    // A v2 prompt answers an acceptance receipt, not the finished turn, so the
+    // command's transcript line arrives afterwards.
+    await prompt(agent, created.sessionId, '/status', 30_000);
+    const text = () =>
+      updates(agent)
+        .filter((update) => update.sessionUpdate === 'agent_message_chunk')
+        .map((update) => update.content?.text ?? '')
+        .join('\n');
+    await waitFor(() => /Protocol: ACP v2 \(draft\)/.test(text()), '/status on v2');
+  });
 });
 
 test('/status reflects plan and swarm modes', async () => {

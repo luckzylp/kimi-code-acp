@@ -152,7 +152,8 @@ Two agents can be installed side by side: this adapter, and the official
 answer `/status` differently, which is the quickest way to tell them apart:
 
 ```
-Adapter: kimi-code-acp 0.42.0 (standalone)     # this adapter
+Adapter: kimi-code-acp 0.44.0 (standalone)     # this adapter
+Protocol: ACP v1
 Model: smitai/deepseek-flash
 Thinking: medium
 Permission: manual
@@ -190,7 +191,10 @@ not this one — no configuration of this adapter is involved. Check, in order:
 
 `/status` reports the executable the answer came from as `(standalone)` for a
 release binary and `(node <main.mjs>)` for the npm bundle, so a screenshot is
-enough to say which of the two is installed.
+enough to say which of the two is installed. It also names the ACP version the
+connection serves (`Protocol: ACP v1`, or `v2 (draft)` for a client on the
+experimental draft) — the one thing about a session that the model's own status
+cannot answer.
 
 ## Custom API key
 
@@ -362,10 +366,13 @@ verified end to end.** Present today:
   (always on v2), and as transcript messages otherwise
 - **cursors and rewind**: clients that declare `session.cursors` get a
   `cursor_update` per user prompt (live prompts anchor after the previous
-  entity, replayed ones before the message); `_session/rewind` drops the
-  message and everything after it by undoing one engine turn per dropped
-  message, returns `{rewound:false,reason:'busy'}` mid-run, and rejects
-  unknown cursors
+  entity, replayed ones before the message); `session/rewind` drops the message
+  and everything after it by undoing one engine turn per dropped message —
+  cancelling a running turn first, then reporting the cut with `session_rewound`
+  before it answers — and a cursor offers `rewind` only to a client that also
+  declares `session.rewind`. AIR's `_session/rewind` keeps its older contract:
+  `{rewound:false,reason:'busy'}` mid-run instead of cancelling, and unknown
+  cursors are rejected on both
 - **subagent sessions**: a client that declares `subagents` (Zed's acp-beta
   flag) gets `subagent_update` for each child (title, description, inherited
   cwd, running/idle state) and the child's text on its own session id; the

@@ -52,6 +52,7 @@ import {
   type CreateElicitationRequest,
   type CreateElicitationResponse,
   type QuotaPool,
+  type RewindSessionResponse,
   methods,
   RequestError,
 } from '@agentclientprotocol/sdk/unstable';
@@ -135,6 +136,7 @@ import {
 import {
   parseRewindRequest,
   REWIND_METHOD,
+  REWIND_SESSION_METHOD,
   type RewindRequest,
   type RewindResponse,
 } from './rewind';
@@ -306,6 +308,8 @@ export function createAgentApp(
     .onRequest('session/set_mode', (context) => setMode(state, context.params))
     .onRequest(STEER_METHOD, parseSteerRequest, (context) => steerRequest(state, context.params))
     .onRequest(GOAL_METHOD, parseGoalRequest, (context) => goalRequest(state, context.params))
+    // The spec method: the SDK parses `{sessionId, cursorId}` from its schema.
+    .onRequest(REWIND_SESSION_METHOD, (context) => rewindSessionRequest(state, context.params))
     .onRequest(REWIND_METHOD, parseRewindRequest, (context) => rewindRequest(state, context.params))
     .onRequest(RENAME_METHOD, parseRenameRequest, (context) => renameRequest(state, context.params))
     .onRequest(SET_TITLE_METHOD, parseSetTitleRequest, (context) => setTitleRequest(state, context.params))
@@ -730,6 +734,7 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
     terminalOutputDelta: state.capabilities.terminalOutputDelta,
     promptSuggestions: state.capabilities.promptSuggestions,
     cursors: state.capabilities.cursors,
+    rewind: state.capabilities.rewind,
     notices: state.capabilities.notices || v2,
     compaction: state.capabilities.compaction,
     air: state.capabilities.air,
@@ -1296,10 +1301,6 @@ export async function steerRequest(state: AgentState, params: SteerRequest): Pro
 }
 
 /**
- * `_session/rewind`: drop the user message a cursor lies before, and
- * everything after it, by undoing one engine turn per dropped message.
- */
-/**
  * `_session/batch_get`: the rows AIR shows for named sessions. A missing id is
  * a resource-not-found error (`-32002`), as AIR expects.
  */
@@ -1414,6 +1415,53 @@ export async function renameRequest(
   return {};
 }
 
+/**
+ * How long `session/rewind` waits for a cancelled turn to stop before it gives
+ * up. A turn that will not stop is the only case that reaches this bound: the
+ * engine answers a cancel at its next step boundary.
+ */
+const REWIND_CANCEL_TIMEOUT_MS = 5_000;
+
+/**
+ * `session/rewind` (ACP 1.25): drop the user message a cursor lies before, and
+ * everything after it.
+ *
+ * The spec makes the Agent cancel a running turn first, as if `session/cancel`
+ * had arrived, and send the `session_rewound` update before it answers. The
+ * response itself carries nothing: the update it already sent is what tells
+ * the client which history to drop.
+ */
+export async function rewindSessionRequest(
+  state: AgentState,
+  params: RewindRequest,
+): Promise<RewindSessionResponse> {
+  const entry = state.sessions.get(params.sessionId);
+  if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
+  // Reject before cancelling: a cursor we never announced must not cut a turn.
+  if (entry.bridge.rewindIndex(params.cursorId) === undefined) {
+    throw RequestError.invalidParams(undefined, `unknown cursor: ${params.cursorId}`);
+  }
+  if (entry.bridge.isBusy()) {
+    cancel(state, { sessionId: params.sessionId });
+    if (!(await entry.bridge.waitUntilIdle(REWIND_CANCEL_TIMEOUT_MS))) {
+      throw RequestError.internalError(
+        undefined,
+        'the running turn did not stop, so the session was not rewound',
+      );
+    }
+  }
+  const count = await dropFromCursor(entry, params.cursorId);
+  // Before the response, never after: `session_rewound` is what removes the
+  // history, so a client answered first would keep entities the engine dropped.
+  await entry.bridge.publishRewind(params.cursorId);
+  log.info('acp: session rewound', { sessionId: params.sessionId, cursorId: params.cursorId, count });
+  return {};
+}
+
+/**
+ * `_session/rewind` (AIR extension): the same cut, but it refuses a busy
+ * session instead of cancelling it, and reports the outcome in its response.
+ */
 export async function rewindRequest(
   state: AgentState,
   params: RewindRequest,
@@ -1421,20 +1469,28 @@ export async function rewindRequest(
   const entry = state.sessions.get(params.sessionId);
   if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   if (entry.bridge.isBusy()) return { rewound: false, reason: 'busy' };
-  const index = entry.bridge.rewindIndex(params.cursorId);
-  if (index === undefined) {
-    throw RequestError.invalidParams(undefined, `unknown cursor: ${params.cursorId}`);
-  }
-  const count = entry.bridge.userMessageCount() - index;
-  if (count > 0) {
-    await entry.session.undoHistory(count);
-    entry.bridge.truncateUserMessages(index);
-    // The first prompt may be one of the dropped messages; `/title` then reads
-    // the current history instead of generating from text that is gone.
-    entry.firstUserText = undefined;
-  }
+  const count = await dropFromCursor(entry, params.cursorId);
   log.info('acp: session rewound', { sessionId: params.sessionId, cursorId: params.cursorId, count });
   return { rewound: true };
+}
+
+/**
+ * Cut the session's history from `cursorId` on, one engine undo per dropped
+ * user turn, and report how many turns went.
+ */
+async function dropFromCursor(entry: SessionEntry, cursorId: string): Promise<number> {
+  const index = entry.bridge.rewindIndex(cursorId);
+  if (index === undefined) {
+    throw RequestError.invalidParams(undefined, `unknown cursor: ${cursorId}`);
+  }
+  const count = entry.bridge.userMessageCount() - index;
+  if (count <= 0) return 0;
+  await entry.session.undoHistory(count);
+  entry.bridge.truncateUserMessages(index);
+  // The first prompt may be one of the dropped messages; `/title` then reads
+  // the current history instead of generating from text that is gone.
+  entry.firstUserText = undefined;
+  return count;
 }
 
 /** `_session/goal`: set or clear the session's goal (AIR extension). */
@@ -1685,6 +1741,7 @@ export async function prompt(
     sessionId: entry.session.id,
     session: entry.session,
     harness: await harnessOf(state),
+    protocol: state.protocol,
     setTitle: async (title: string) => {
       await withTitleLock(entry, async () => {
         await runtime.harness.renameSession({ id: entry.session.id, title });

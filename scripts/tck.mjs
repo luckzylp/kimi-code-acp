@@ -94,14 +94,24 @@ async function ensureCheckout(dir) {
   if (checked !== 0) throw new Error('could not check out the pinned acp-tck commit');
 }
 
+/** The `acp-tck` entry point of a synced venv: `bin/` on POSIX, `Scripts/` on Windows. */
+function tckEntryPoint(dir) {
+  const candidates =
+    process.platform === 'win32'
+      ? [join(dir, '.venv', 'Scripts', 'acp-tck.exe'), join(dir, '.venv', 'Scripts', 'acp-tck')]
+      : [join(dir, '.venv', 'bin', 'acp-tck')];
+  return candidates.find((candidate) => existsSync(candidate));
+}
+
 async function ensureVenv(dir) {
-  const tckBin = join(dir, '.venv', 'bin', 'acp-tck');
-  if (existsSync(tckBin)) return tckBin;
+  const installed = tckEntryPoint(dir);
+  if (installed !== undefined) return installed;
   process.stderr.write('[tck] installing the TCK environment with uv\n');
   const synced = await run(uvBinary(), ['sync', '--all-packages'], { cwd: dir });
   if (synced !== 0) throw new Error('uv sync failed');
-  if (!existsSync(tckBin)) throw new Error('uv did not install the acp-tck entry point');
-  return tckBin;
+  const entry = tckEntryPoint(dir);
+  if (entry === undefined) throw new Error('uv did not install the acp-tck entry point');
+  return entry;
 }
 
 async function runSuite({ acpTck, suite, filter, reportDir, homeDir, workDir }) {

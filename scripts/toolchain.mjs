@@ -133,11 +133,19 @@ function corepackRoots() {
  * How to run npm under the resolved node: the CLI script shipped with that
  * node, so npm's own engine checks see the same node the rest of the build
  * uses (running `npm` from PATH can resolve to an older node).
+ *
+ * The CLI sits in `../lib/node_modules/npm` on POSIX and in
+ * `node_modules/npm` on Windows, where `npm` on PATH is a `.cmd` shim that
+ * Node refuses to spawn without a shell.
  */
 function resolveNpm(nodeDir) {
   const node = nodeDir === undefined ? process.execPath : join(nodeDir, 'node');
-  const cli = join(nodeDir === undefined ? dirname(process.execPath) : nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
-  if (existsSync(cli)) return { node, prefix: [cli] };
+  const binDir = nodeDir === undefined ? dirname(process.execPath) : nodeDir;
+  const cli = [
+    join(binDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    join(binDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ].find((candidate) => existsSync(candidate));
+  if (cli !== undefined) return { node, prefix: [cli] };
   return { node: 'npm', prefix: [] };
 }
 

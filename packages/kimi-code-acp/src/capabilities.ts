@@ -23,6 +23,8 @@ export interface ClientCapabilities {
   readonly promptSuggestions: boolean;
   /** `session.cursors`: the client accepts `cursor_update` and may rewind. */
   readonly cursors: boolean;
+  /** `session.rewind`: the client accepts `session_rewound` and may rewind. */
+  readonly rewind: boolean;
   /** `session.notices`: the client renders structured notices. */
   readonly notices: boolean;
   /** `session.compaction`: the client renders `compaction_update`. */
@@ -43,6 +45,7 @@ const NONE: ClientCapabilities = {
   fsWrite: false,
   promptSuggestions: false,
   cursors: false,
+  rewind: false,
   notices: false,
   compaction: false,
   air: false,
@@ -72,6 +75,7 @@ export function readClientCapabilities(capabilities: CapabilitiesCarrier): Clien
     | {
         readonly promptSuggestions?: unknown;
         readonly cursors?: unknown;
+        readonly rewind?: unknown;
         readonly notices?: unknown;
         readonly compaction?: unknown;
       }
@@ -85,6 +89,7 @@ export function readClientCapabilities(capabilities: CapabilitiesCarrier): Clien
     fsWrite: capabilities?.fs?.writeTextFile === true,
     promptSuggestions: session?.promptSuggestions != null,
     cursors: session?.cursors != null,
+    rewind: session?.rewind != null,
     notices: session?.notices != null,
     compaction: session?.compaction != null,
     air: airExtension(capabilities) !== undefined,
@@ -98,7 +103,9 @@ export function readClientCapabilities(capabilities: CapabilitiesCarrier): Clien
  */
 export function readV2Capabilities(capabilities: unknown): ClientCapabilities {
   const record = (capabilities ?? {}) as Record<string, unknown>;
-  const session = record['session'] as { readonly promptSuggestions?: unknown } | undefined;
+  const session = record['session'] as
+    | { readonly promptSuggestions?: unknown; readonly cursors?: unknown; readonly rewind?: unknown }
+    | undefined;
   const elicitation = record['elicitation'] as { readonly form?: unknown } | undefined;
   const auth = record['auth'] as { readonly terminal?: unknown } | undefined;
   // The 1.3 draft spells terminal auth support as a boolean; the later draft
@@ -106,6 +113,8 @@ export function readV2Capabilities(capabilities: unknown): ClientCapabilities {
   return {
     ...NONE,
     promptSuggestions: session?.promptSuggestions != null,
+    cursors: session?.cursors != null,
+    rewind: session?.rewind != null,
     elicitationForm: elicitation?.form != null,
     // The v2 draft treats every session as subagent-capable.
     subagents: true,

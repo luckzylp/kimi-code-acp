@@ -26,6 +26,7 @@ import {
   harnessOf,
   loadSession,
   rewindRequest,
+  rewindSessionRequest,
   listSessions,
   logout,
   newSession,
@@ -43,7 +44,7 @@ import {
 } from './agent';
 import { LOGIN_METHOD_ID } from './auth';
 import { GOAL_METHOD, parseGoalRequest } from './goal-extension';
-import { parseRewindRequest, REWIND_METHOD } from './rewind';
+import { parseRewindRequest, REWIND_METHOD, REWIND_SESSION_METHOD } from './rewind';
 import { readV2Capabilities, type ClientCapabilities } from './capabilities';
 import { log } from './log';
 import { isSea } from 'node:sea';
@@ -156,6 +157,10 @@ export function createV2App(state: AgentState): { app: v2.AgentApp } {
     )
     .onRequest(GOAL_METHOD, parseGoalRequest, (context) =>
       guarded(async () => (await goalRequest(state, context.params)) as never),
+    )
+    // The spec method: the SDK parses `{sessionId, cursorId}` from its schema.
+    .onRequest(REWIND_SESSION_METHOD, (context) =>
+      guarded(async () => (await rewindSessionRequest(state, context.params)) as never),
     )
     .onRequest(REWIND_METHOD, parseRewindRequest, (context) =>
       guarded(async () => (await rewindRequest(state, context.params)) as never),

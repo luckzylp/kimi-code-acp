@@ -50,7 +50,13 @@ import { describeEngineTurn } from './engine-turn';
 import { log } from './log';
 import { Outbox } from './outbox';
 import { airMeta } from './air-extension';
-import { cursorUpdate, liveCursorUpdate, messageIdOfCursor, type CursorEntity } from './rewind';
+import {
+  cursorUpdate,
+  liveCursorUpdate,
+  messageIdOfCursor,
+  sessionRewound,
+  type CursorEntity,
+} from './rewind';
 import { acpToolCallId, ToolCalls } from './tool-calls';
 import { answerForTurnEnd, type TurnAnswer, type TurnEndError } from './turn-end';
 import { planIdleStatus, planPromptEnd, planTurnEnd, turnOwnsRun } from './turn-ledger';
@@ -209,6 +215,8 @@ export interface SessionBridgeOptions {
   readonly promptSuggestions?: boolean;
   /** The client accepts `cursor_update` and may rewind (`session.cursors`). */
   readonly cursors?: boolean;
+  /** The client accepts `session_rewound` (`session.rewind`). */
+  readonly rewind?: boolean;
   /** The client renders structured notices (`session.notices`). */
   readonly notices?: boolean;
   /** The client renders `compaction_update` (`session.compaction`). */
@@ -579,10 +587,11 @@ export class SessionBridge {
     // therefore no `fork` capability a client could not use).
     if (this.userMessageIds.length <= 1) return;
     if (!options.announce || this.options.cursors !== true || this.disposed) return;
+    const canRewind = this.options.rewind === true;
     void this.post(
       options.anchor === undefined
-        ? cursorUpdate(this.options.sessionId, messageId)
-        : liveCursorUpdate(this.options.sessionId, messageId, options.anchor),
+        ? cursorUpdate(this.options.sessionId, messageId, canRewind)
+        : liveCursorUpdate(this.options.sessionId, messageId, options.anchor, canRewind),
     );
   }
 
@@ -625,6 +634,40 @@ export class SessionBridge {
   /** Forget the messages from `index` on after they were undone. */
   truncateUserMessages(index: number): void {
     this.userMessageIds.length = Math.max(0, index);
+  }
+
+  /**
+   * Tell the client its history was cut, for `session/rewind`.
+   *
+   * Only a client that declared `session.rewind` may receive it, and it has to
+   * arrive before the response that reports the rewind: the update is what
+   * makes the client drop the history, so a client that answers first would
+   * hold entities the engine no longer has.
+   */
+  async publishRewind(cursorId: string): Promise<void> {
+    if (this.options.rewind !== true) return;
+    await this.post(sessionRewound(this.options.sessionId, cursorId));
+    await this.flush();
+  }
+
+  /**
+   * Wait until no run owns the session, at most `timeoutMs`. False on timeout.
+   *
+   * `session/rewind` must cancel a running turn and rewind after it stopped.
+   * The predicate that decides "stopped" (`isBusy`) flips in several places —
+   * a run settling, a turn ending, a queued run promoted or dropped, a goal
+   * hold closing — so it is read here rather than kept as a waiter that every
+   * one of those places would have to remember to release.
+   */
+  async waitUntilIdle(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.isBusy()) {
+      if (Date.now() >= deadline) return false;
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 10);
+      });
+    }
+    return true;
   }
 
   /** The goal whose card is currently on screen, if any. */

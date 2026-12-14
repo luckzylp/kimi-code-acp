@@ -83,6 +83,13 @@ const v1Notifications: Record<string, unknown>[] = [
   { sessionUpdate: 'config_option_update', configOptions: [v1ConfigOption] },
   { sessionUpdate: 'session_info_update', title: 'A title' },
   { sessionUpdate: 'usage_update', used: 1200, size: 200000 },
+  {
+    sessionUpdate: 'cursor_update',
+    cursorId: 'before:m1',
+    anchor: { type: 'user_message', messageId: 'm1', position: 'before' },
+    capabilities: { fork: {}, rewind: {} },
+  },
+  { sessionUpdate: 'session_rewound', cursorId: 'before:m1' },
 ];
 
 describe('v2 wire contract', () => {
@@ -177,6 +184,23 @@ describe('v2 wire contract', () => {
     for (const update of translated) {
       expectValid(zod['zSessionUpdate'], update, String(update.sessionUpdate));
     }
+  });
+
+  it('the session/rewind request and response match the v2 schema', () => {
+    expectValid(
+      zod['zRewindSessionRequest'],
+      { sessionId: SESSION, cursorId: 'before:m1' },
+      'session/rewind',
+    );
+    expectValid(zod['zRewindSessionResponse'], {}, 'session/rewind response');
+  });
+
+  it('reads the rewind capability the client declared', () => {
+    expect(readV2Capabilities({ session: { cursors: {}, rewind: {} } })).toMatchObject({
+      cursors: true,
+      rewind: true,
+    });
+    expect(readV2Capabilities({ session: {} }).rewind).toBe(false);
   });
 
   it('state updates match the v2 schema', () => {

@@ -23,6 +23,8 @@ export interface CommandRuntime {
   readonly sessionId: string;
   readonly session: KimiSession;
   readonly harness: KimiHarness;
+  /** The ACP version this connection is serving; `/status` reports it. */
+  readonly protocol: 1 | 2;
   /** Rename the session; a title the user chose is final. */
   readonly setTitle?: ((title: string) => Promise<void>) | undefined;
   /** Generate a title from the session's own prompt with its model. */
@@ -86,6 +88,10 @@ const STATUS: SlashCommandSpec = {
     return {
       text: [
         `Adapter: kimi-code-acp ${VERSION} (${packaging()})`,
+        // The connection's ACP version, not the session's: a repeated
+        // `initialize` can move it, and a client that renders v2 updates
+        // differently needs to know which one it is talking to.
+        `Protocol: ACP v${runtime.protocol}${runtime.protocol === 2 ? ' (draft)' : ''}`,
         `Model: ${status.model ?? '(default)'}`,
         `Thinking: ${status.thinkingEffort}`,
         `Permission: ${status.permission}`,

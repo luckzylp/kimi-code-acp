@@ -111,6 +111,16 @@ const updates: Array<[string, Record<string, unknown>]> = [
     },
   ],
   [
+    'cursor_update (fork only, no session.rewind)',
+    {
+      sessionUpdate: 'cursor_update',
+      cursorId: 'before:m1',
+      anchor: { type: 'user_message', messageId: 'm1', position: 'before' },
+      capabilities: { fork: {} },
+    },
+  ],
+  ['session_rewound', { sessionUpdate: 'session_rewound', cursorId: 'before:m1' }],
+  [
     'prompt_suggestions_update',
     {
       sessionUpdate: 'prompt_suggestions_update',
@@ -180,6 +190,27 @@ describe('v1 wire contract', () => {
       },
       'providers/list',
     );
+  });
+
+  it('the session/rewind request and response match the v1 schema', () => {
+    expectValid(
+      zod['zRewindSessionRequest'],
+      { sessionId: SESSION, cursorId: 'before:m1' },
+      'session/rewind',
+    );
+    // The response carries no history: the client learned it from the
+    // `session_rewound` update it already applied.
+    expectValid(zod['zRewindSessionResponse'], {}, 'session/rewind response');
+  });
+
+  it('reads the rewind capability the client declared', () => {
+    expect(readClientCapabilities({ session: { cursors: {}, rewind: {} } })).toMatchObject({
+      cursors: true,
+      rewind: true,
+    });
+    // Declaring cursors alone is not declaring rewind: the cursor may not
+    // advertise it then.
+    expect(readClientCapabilities({ session: { cursors: {} } }).rewind).toBe(false);
   });
 
   it('every projected session update matches the v1 schema', () => {
