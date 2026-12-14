@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { stateUpdate, toV2Updates } from '../src/v2-updates';
+import { chunkPrimer, stateUpdate, toV2Updates } from '../src/v2-updates';
 
 const SESSION = 'session_test';
 
@@ -167,5 +167,30 @@ describe('stateUpdate', () => {
       state: 'idle',
       stopReason: 'cancelled',
     });
+  });
+});
+
+describe('chunkPrimer', () => {
+  it('names the whole entity a chunk builds', () => {
+    expect(chunkPrimer({ sessionUpdate: 'user_message_chunk', messageId: 'm1' })).toEqual({
+      sessionUpdate: 'user_message',
+      messageId: 'm1',
+      content: [],
+    });
+    expect(chunkPrimer({ sessionUpdate: 'agent_message_chunk', messageId: 'm2' })).toEqual({
+      sessionUpdate: 'agent_message',
+      messageId: 'm2',
+      content: [],
+    });
+    expect(chunkPrimer({ sessionUpdate: 'agent_thought_chunk', messageId: 'm3' })).toEqual({
+      sessionUpdate: 'agent_thought',
+      messageId: 'm3',
+      content: [],
+    });
+  });
+
+  it('has no primer for a whole update or an id-less chunk', () => {
+    expect(chunkPrimer({ sessionUpdate: 'tool_call_update', toolCallId: 'c1' })).toBeUndefined();
+    expect(chunkPrimer({ sessionUpdate: 'user_message_chunk' })).toBeUndefined();
   });
 });

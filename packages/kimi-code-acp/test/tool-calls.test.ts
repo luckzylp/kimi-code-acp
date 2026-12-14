@@ -124,3 +124,108 @@ describe('pendingCall', () => {
     expect(pending?.content?.[0]).toMatchObject({ type: 'diff', path: 'tool-calls.test.ts' });
   });
 });
+
+describe('detached background tasks', () => {
+  function harness() {
+    const emitted: Array<{ update: Record<string, unknown> }> = [];
+    const calls = new ToolCalls({
+      sessionId: 'session_test',
+      cwd: () => '/tmp',
+      shadowTerminals: true,
+      emit: (notification) => emitted.push(notification as never),
+    });
+    return { calls, emitted };
+  }
+
+  function startBash(calls: ToolCalls, turnId = 1, toolCallId = 'call_bash') {
+    calls.started({
+      turnId,
+      toolCallId,
+      name: 'Bash',
+      args: { command: 'sleep 5; echo LATE' },
+      description: 'Running: sleep 5; echo LATE',
+      display: { kind: 'command', command: 'sleep 5; echo LATE', cwd: '/tmp' },
+    } as never);
+  }
+
+  it('keeps the card open when the tool ends with a detach acknowledgment', () => {
+    const { calls, emitted } = harness();
+    startBash(calls);
+    calls.updated({
+      turnId: 1,
+      toolCallId: 'call_bash',
+      taskId: 'task_1',
+      detached: true,
+      status: 'aborted',
+      fields: {},
+      output: { offset: 0, text: 'building...\n' },
+    } as never);
+    calls.result({ turnId: 1, toolCallId: 'call_bash', output: 'Moved to the background.' } as never);
+
+    const updates = emitted.map((entry) => entry.update);
+    const terminalExits = updates.filter((update) => (update._meta as Record<string, unknown> | undefined)?.['terminal_exit'] !== undefined);
+    expect(terminalExits).toHaveLength(0);
+    expect(updates.at(-1)?.['status']).toBe('in_progress');
+    // The output streamed before the detach stays on the terminal.
+    const output = updates
+      .map((update) => ((update._meta as Record<string, unknown> | undefined)?.['terminal_output'] as { data?: string } | undefined)?.data ?? '')
+      .join('');
+    expect(output).toContain('building...');
+  });
+
+  it('closes the card with the task exit code, not the detach default', () => {
+    const { calls, emitted } = harness();
+    startBash(calls);
+    calls.updated({ turnId: 1, toolCallId: 'call_bash', taskId: 'task_1', detached: true, status: 'aborted', fields: {} } as never);
+    calls.result({ turnId: 1, toolCallId: 'call_bash', output: 'Moved to the background.' } as never);
+    calls.finishTask('task_1', { status: 'completed', exitCode: 0 });
+    const last = emitted.at(-1)?.update as { status: string; _meta?: { terminal_exit?: { exit_code?: number } } };
+    expect(last.status).toBe('completed');
+    expect(last._meta?.terminal_exit?.exit_code).toBe(0);
+    // A killed task is a failure even when no exit code was reported.
+    const killed = harness();
+    startBash(killed.calls);
+    killed.calls.updated({ turnId: 1, toolCallId: 'call_bash', taskId: 'task_2', detached: true, status: 'aborted', fields: {} } as never);
+    killed.calls.result({ turnId: 1, toolCallId: 'call_bash', output: 'Moved to the background.' } as never);
+    killed.calls.finishTask('task_2', { status: 'killed' });
+    const final = killed.emitted.at(-1)?.update as { status: string; _meta?: { terminal_exit?: { exit_code?: number } } };
+    expect(final.status).toBe('failed');
+    expect(final._meta?.terminal_exit?.exit_code).toBe(1);
+  });
+
+  it('does not settle a task-bound card when its turn ends', () => {
+    const { calls, emitted } = harness();
+    startBash(calls);
+    calls.updated({ turnId: 1, toolCallId: 'call_bash', taskId: 'task_1', detached: true, status: 'aborted', fields: {} } as never);
+    calls.result({ turnId: 1, toolCallId: 'call_bash', output: 'Moved to the background.' } as never);
+    const before = emitted.length;
+    calls.settleTurn(1, 'completed');
+    expect(emitted).toHaveLength(before);
+  });
+
+  it('ignores a late update after the card is finished', () => {
+    const { calls, emitted } = harness();
+    startBash(calls);
+    calls.result({ turnId: 1, toolCallId: 'call_bash', output: 'done', isError: false } as never);
+    const finished = emitted.length;
+    calls.updated({ turnId: 1, toolCallId: 'call_bash', taskId: '', detached: false, status: 'success', fields: {} } as never);
+    calls.result({ turnId: 1, toolCallId: 'call_bash', output: 'again', isError: true } as never);
+    expect(emitted).toHaveLength(finished);
+  });
+
+  it('keys cards by turn, so a reused provider id cannot cross turns', () => {
+    const { calls, emitted } = harness();
+    startBash(calls, 9, 'call_0');
+    startBash(calls, 10, 'call_0');
+    calls.result({ turnId: 9, toolCallId: 'call_0', output: 'nine', isError: false } as never);
+    const done = emitted
+      .map((entry) => entry.update)
+      .filter((update) => update['status'] === 'completed')
+      .map((update) => update['toolCallId']);
+    expect(done).toEqual(['9:call_0']);
+    calls.result({ turnId: 10, toolCallId: 'call_0', output: 'ten', isError: false } as never);
+    expect(
+      emitted.map((entry) => entry.update).filter((update) => update['status'] === 'completed').map((update) => update['toolCallId']),
+    ).toEqual(['9:call_0', '10:call_0']);
+  });
+});

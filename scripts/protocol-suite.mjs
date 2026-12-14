@@ -10,7 +10,7 @@
  *
  *   node scripts/protocol-suite.mjs [filter]
  */
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -936,6 +936,86 @@ test('session/load replays history and accepts a prompt', async () => {
     rmSync(homeDir, { recursive: true, force: true });
     rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test('session/load replays history after a close in the same process', async () => {
+  await withAgent({ script: [{ kind: 'text', text: 'The password is BANANA.' }] }, async ({ agent, workDir }) => {
+    await boot(agent);
+    const sessionId = await newSession(agent, workDir);
+    await prompt(agent, sessionId, 'remember BANANA');
+    await agent.request('session/close', { sessionId }, 10_000);
+    const before = updates(agent).length;
+    await agent.request('session/load', { sessionId, cwd: workDir, mcpServers: [] }, 30_000);
+    // A closed session must not stay in the SDK's active-session map: a load
+    // would get that handle back, whose resume state carries no replay, and
+    // the client would be sent an empty history with the session id unchanged
+    // (which reads as "the context disappeared, it is a new session").
+    const replayed = updates(agent).slice(before);
+    const user = replayed.filter((update) => update.sessionUpdate === 'user_message_chunk');
+    const answer = replayed
+      .filter((update) => update.sessionUpdate === 'agent_message_chunk')
+      .map((update) => update.content?.text ?? '')
+      .join('');
+    if (user.length === 0) throw new Error('the load replayed no user message');
+    if (!answer.includes('BANANA')) throw new Error(`the load replayed no answer: ${answer.slice(0, 200)}`);
+  });
+});
+
+test('session/load of a live session replays its history', async () => {
+  await withAgent(
+    { script: [{ kind: 'text', text: 'The password is BANANA.' }, { kind: 'text', text: 'still here' }] },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'remember BANANA');
+      const before = updates(agent).length;
+      // The client re-opens a thread it never closed: the adapter still holds
+      // the engine handle, so the replay must come from the journal, not from
+      // the handle's (empty) creation-time resume state.
+      await agent.request('session/load', { sessionId, cwd: workDir, mcpServers: [] }, 30_000);
+      const replayed = updates(agent).slice(before);
+      const answer = replayed
+        .filter((update) => update.sessionUpdate === 'agent_message_chunk')
+        .map((update) => update.content?.text ?? '')
+        .join('');
+      if (!answer.includes('BANANA')) throw new Error(`the live load replayed no history: ${answer.slice(0, 200)}`);
+      // The reload rebuilt the engine handle; the bridge must still receive events.
+      const response = await prompt(agent, sessionId, 'are you still there?');
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+      if (!lastText(agent).includes('still here')) throw new Error('the reloaded session stopped streaming');
+    },
+  );
+});
+
+test('session/set_model switches the model like set_config_option', async () => {
+  await withAgent(
+    {
+      script: [{ kind: 'text', text: 'The password is BANANA.' }, { kind: 'text', text: 'the other model answered' }],
+      // A second alias on the same provider, so a session model can move.
+      setupHome: (homeDir) => {
+        const configPath = join(homeDir, 'config.toml');
+        const baseUrl = /baseUrl = "([^"]+)"/.exec(readFileSync(configPath, 'utf8'))?.[1];
+        appendFileSync(
+          configPath,
+          `\n[models.other]\nname = "other-model"\nprotocol = "openai"\nbaseUrl = "${baseUrl}"\napiKey = "test-token"\nmaxContextSize = 8192\n`,
+        );
+      },
+    },
+    async ({ agent, provider, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'remember BANANA');
+      await agent.request('session/set_model', { sessionId, modelId: 'other' }, 30_000);
+      const update = updates(agent).filter((entry) => entry.sessionUpdate === 'config_option_update').at(-1);
+      const model = (update?.configOptions ?? []).find((option) => option.id === 'model');
+      if (model?.currentValue !== 'other') throw new Error(`set_model left the model at ${JSON.stringify(model?.currentValue)}`);
+      const response = await prompt(agent, sessionId, 'what did I say?');
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+      const body = provider.requests.at(-1)?.body ?? '';
+      if (!body.includes('BANANA')) throw new Error('the model switch lost the history');
+      if (JSON.parse(body).model !== 'other-model') throw new Error(`the next request used ${JSON.parse(body).model}`);
+    },
+  );
 });
 
 test('session/fork yields a working session and delete removes it', async () => {
@@ -3383,11 +3463,37 @@ test('an auto-backgrounded command settles the prompt and reports in a later tur
       // Generating with Stop for as long as the command runs.
       const result = await prompt(agent, sessionId, 'run the slow build', 120_000);
       if (result.stopReason !== 'end_turn') throw new Error(`stopReason ${JSON.stringify(result)}`);
+      // The card follows the task, not the turn: a command that keeps running
+      // must not be closed (or marked failed) when its turn ends.
+      const card = (list) =>
+        list.filter(
+          (update) =>
+            (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') &&
+            update.toolCallId === '0:call_slow',
+        );
+      const settledAt = updates(agent).length;
+      const early = card(updates(agent).slice(0, settledAt));
+      if (early.some((update) => update._meta?.terminal_exit !== undefined)) {
+        throw new Error('the terminal closed while the command was still running');
+      }
+      if (early.some((update) => update.status === 'completed' || update.status === 'failed')) {
+        throw new Error(`the card settled early: ${JSON.stringify(early.map((update) => update.status))}`);
+      }
       // Its result still reaches the client: the engine starts a turn for it,
       // and the adapter adopts and announces that turn.
       await waitFor(() => lastText(agent).includes('The command finished'), 'the result turn', 30_000);
       const notes = updates(agent).filter((update) => update.sessionUpdate === 'user_message_chunk');
       if (notes.length === 0) throw new Error('the result turn was not announced');
+      // The task's own outcome closes the card, with the command's exit code.
+      const final = card(updates(agent)).at(-1);
+      if (final?.status !== 'completed') throw new Error(`the card ended ${JSON.stringify(final?.status)}`);
+      if (final?._meta?.terminal_exit?.exit_code !== 0) {
+        throw new Error(`terminal_exit ${JSON.stringify(final?._meta?.terminal_exit)}`);
+      }
+      const output = card(updates(agent))
+        .map((update) => update._meta?.terminal_output?.data ?? '')
+        .join('');
+      if (!output.includes('LATE_DONE')) throw new Error('the task output never reached the terminal');
     },
   );
 });

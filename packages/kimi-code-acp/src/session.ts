@@ -53,6 +53,7 @@ import { airMeta } from './air-extension';
 import { cursorUpdate, liveCursorUpdate, messageIdOfCursor, type CursorEntity } from './rewind';
 import { acpToolCallId, ToolCalls } from './tool-calls';
 import { answerForTurnEnd, type TurnAnswer, type TurnEndError } from './turn-end';
+import { planIdleStatus, planPromptEnd, planTurnEnd, turnOwnsRun } from './turn-ledger';
 
 interface Run {
   readonly resolve: (reason: StopReason) => void;
@@ -193,6 +194,8 @@ interface BackgroundTaskInfoLike {
   readonly taskId?: unknown;
   readonly kind?: unknown;
   readonly parentToolCallId?: unknown;
+  readonly status?: unknown;
+  readonly exitCode?: unknown;
 }
 
 export interface SessionBridgeOptions {
@@ -373,6 +376,20 @@ export class SessionBridge {
     // than surfacing "Session is closed" in the transcript.
     if (this.disposed) return Promise.resolve();
     return this.outbox.push(notification);
+  }
+
+  /**
+   * True while work the session started is still live: a run, a background
+   * task, a subagent or a child turn. `isBusy()` deliberately excludes a task
+   * that owes no turn; a load must not close the engine session under it.
+   */
+  hasLiveWork(): boolean {
+    return (
+      this.isBusy() ||
+      this.backgroundTasks.size > 0 ||
+      this.activeSubagents.size > 0 ||
+      this.activeChildTurns.size > 0
+    );
   }
 
   /**
@@ -1304,62 +1321,48 @@ export class SessionBridge {
           event.error as TurnEndError | undefined,
           run?.cancelRequested === true || run?.cancelled === true,
         );
-        // The ended turn belonged to an adopted engine turn: the adopted run
-        // ends with it, and a waiting steered prompt may now lead the next turn.
-        if (run !== undefined && !run.settled && run.adopted === true) {
-          this.turnAssistantText = '';
-          // Nobody waits on an adopted run, so a failure has no request to
-          // answer: it ends the generating state the turn was streaming into,
-          // and the engine's own `error` event carries the reason.
-          this.settleAnswer(run, 'stopReason' in answer ? answer : { stopReason: 'end_turn' });
-          this.promoteQueued();
-          return;
-        }
-        // A prompt can be submitted while the previous turn is still ending.
-        // That old turn must not settle the new run; its own turn is next.
-        if (run !== undefined && !run.settled && run.skipTurnId === event.turnId) {
-          run.skipTurnId = undefined;
-          this.turnAssistantText = '';
-          log.info('acp: turn ended before the new run started', {
-            sessionId: this.sessionId,
+        // Turn ownership is one decision (src/turn-ledger.ts): the bridge
+        // supplies the facts and applies the plan, so four holds no longer
+        // each guess at the same question from a different branch.
+        const cancelled = 'stopReason' in answer && answer.stopReason === 'cancelled';
+        const owns =
+          run !== undefined &&
+          !run.settled &&
+          run.adopted !== true &&
+          run.skipTurnId !== event.turnId &&
+          turnOwnsRun(turnPromptId, turnOriginKind, run.promptId);
+        const plan = planTurnEnd(
+          {
+            present: run !== undefined,
+            settled: run?.settled === true,
+            adopted: run?.adopted === true,
+            goal: run?.goal === true,
+            skippedTurn: run !== undefined && run.skipTurnId === event.turnId,
+            ownTurnSeen: run?.ownTurnSeen === true,
+            promptId: run?.promptId,
+          },
+          {
             turnId: event.turnId,
-          });
-          this.promoteQueued();
-          return;
-        }
-        // A turn the engine started for work of its own (a killed task's
-        // notification, a schedule) can run in front of the prompt the client
-        // just submitted: the prompt waits in the engine's queue. Its end must
-        // not answer that prompt, or the editor goes idle while the request the
-        // user typed has not started yet. Hold the run for its own turn, which
-        // the engine runs at this boundary.
-        if (run !== undefined && !run.settled && run.adopted !== true) {
-          const engineStarted = turnOriginKind !== undefined && !USER_PROMPT_ORIGINS.has(turnOriginKind);
-          const otherPrompt =
-            turnPromptId !== undefined && run.promptId !== undefined && turnPromptId !== run.promptId;
-          if (!engineStarted && !otherPrompt) {
-            run.ownTurnSeen = true;
-          } else if (run.ownTurnSeen !== true && this.options.holdForTaskResults === true) {
-            this.turnAssistantText = '';
-            this.deferred = {
-              run,
-              answer: { stopReason: 'end_turn' },
-              graceMs: this.options.runTurnGraceMs ?? RUN_TURN_GRACE_MS,
-            };
-            log.info('acp: run waits for its own turn', {
-              sessionId: this.sessionId,
-              turnId: event.turnId,
-              turnPromptId: turnPromptId ?? null,
-              turnOrigin: turnOriginKind ?? null,
-              runPromptId: run.promptId ?? null,
-            });
-            this.settleWhenTasksDone();
-            return;
-          }
-        }
-        if (run !== undefined && !run.settled && event.reason === 'completed' && run.firstTurnTextReported !== true) {
-          // The first completed turn's answer is the only extra context the
-          // title request gets; a later goal turn must not replace it.
+            reason: event.reason,
+            promptId: turnPromptId,
+            originKind: turnOriginKind,
+            cancelled,
+            holdForTaskResults: this.options.holdForTaskResults === true,
+            awaitsResultTurn: this.awaitsResultTurn(),
+            hasQueuedRun: this.hasQueuedRun(),
+            runTurnGraceMs: this.options.runTurnGraceMs ?? RUN_TURN_GRACE_MS,
+          },
+        );
+        // The run's own turn has now been seen, whichever hold it ends in.
+        if (owns && run !== undefined) run.ownTurnSeen = true;
+        // The first completed turn's answer is the only extra context the title
+        // request gets; a later goal turn must not replace it.
+        if (
+          (plan.kind === 'settle' || plan.kind === 'goal-hold' || plan.kind === 'task-hold') &&
+          run !== undefined &&
+          event.reason === 'completed' &&
+          run.firstTurnTextReported !== true
+        ) {
           run.firstTurnTextReported = true;
           try {
             run.onFirstTurnText?.(this.turnAssistantText);
@@ -1370,28 +1373,50 @@ export class SessionBridge {
             });
           }
         }
-        const cancelled = 'stopReason' in answer && answer.stopReason === 'cancelled';
-        if (run !== undefined && !run.settled && run.adopted !== true) {
-          // A goal's continuation turns end one after another; the run they
-          // belong to waits for the goal itself (a cancel still settles it).
-          if (run.goal === true && !cancelled) {
-            this.goalHold = { run, answer };
+        switch (plan.kind) {
+          case 'settle-adopted': {
+            this.turnAssistantText = '';
+            // Nobody waits on an adopted run, so a failure has no request to
+            // answer: it ends the generating state the turn was streaming into,
+            // and the engine's own `error` event carries the reason.
+            if (run !== undefined) {
+              this.settleAnswer(run, 'stopReason' in answer ? answer : { stopReason: 'end_turn' });
+            }
+            this.promoteQueued();
+            return;
+          }
+          case 'skip-turn': {
+            if (run !== undefined) run.skipTurnId = undefined;
+            this.turnAssistantText = '';
+            log.info('acp: turn ended before the new run started', {
+              sessionId: this.sessionId,
+              turnId: event.turnId,
+            });
+            this.promoteQueued();
+            return;
+          }
+          case 'wait-own-turn': {
+            this.turnAssistantText = '';
+            if (run !== undefined) {
+              this.deferred = { run, answer: { stopReason: 'end_turn' }, graceMs: plan.graceMs };
+            }
+            log.info('acp: run waits for its own turn', {
+              sessionId: this.sessionId,
+              turnId: event.turnId,
+              turnPromptId: turnPromptId ?? null,
+              turnOrigin: turnOriginKind ?? null,
+              runPromptId: run?.promptId ?? null,
+            });
+            this.settleWhenTasksDone();
+            return;
+          }
+          case 'goal-hold': {
+            if (run !== undefined) this.goalHold = { run, answer };
             this.turnAssistantText = '';
             return;
           }
-          // v1: the client derives "generating" from this pending prompt.
-          // Keep it open only while the engine still owes a turn that belongs
-          // to this run — the result turn of a task that just ended, a queued
-          // notice, a child turn. A task still running owes no turn yet (see
-          // `awaitsResultTurn`), so the run settles here and the editor goes
-          // idle instead of showing Stop over a watcher that never exits.
-          if (
-            this.options.holdForTaskResults === true &&
-            !cancelled &&
-            this.awaitsResultTurn() &&
-            !this.hasQueuedRun()
-          ) {
-            this.deferred = { run, answer };
+          case 'task-hold': {
+            if (run !== undefined) this.deferred = { run, answer };
             this.turnAssistantText = '';
             log.info('acp: run waits for background work', {
               sessionId: this.sessionId,
@@ -1406,26 +1431,34 @@ export class SessionBridge {
             this.settleWhenTasksDone();
             return;
           }
+          case 'unowned': {
+            this.turnAssistantText = '';
+            // A turn nobody prompted and nobody adopted (it started while a
+            // cancelled prompt's id was still unknown, or adoption was refused).
+            log.info('acp: turn without a run', {
+              sessionId: this.sessionId,
+              turnId: event.turnId,
+              reason: event.reason,
+            });
+            this.promoteQueued();
+            this.options.onTurnEnded?.();
+            return;
+          }
+          case 'settle': {
+            this.turnAssistantText = '';
+            if (run === undefined) return;
+            // Engine 2.9 runs a prompt as one turn (model steps and tool calls
+            // are steps inside it), so the turn's end is the run's end — the
+            // same settlement the upstream ACP server uses, unless a v1 hold
+            // above keeps it open for the task's result turn. A failed turn
+            // answers with the engine's error, not a silent `end_turn` (#5357).
+            this.settleAnswer(run, answer);
+            // The engine runs a steered message as the turn after this one.
+            this.promoteQueued();
+            this.options.onTurnEnded?.();
+            return;
+          }
         }
-        this.turnAssistantText = '';
-        if (run === undefined || run.settled) {
-          // A turn nobody prompted and nobody adopted (it started while a
-          // cancelled prompt's id was still unknown, or adoption was refused).
-          log.info('acp: turn without a run', { sessionId: this.sessionId, turnId: event.turnId, reason: event.reason });
-          this.promoteQueued();
-          this.options.onTurnEnded?.();
-          return;
-        }
-        // Engine 2.9 runs a prompt as one turn (model steps and tool calls are
-        // steps inside it), so the turn's end is the run's end — the same
-        // settlement the upstream ACP server uses, unless a v1 hold above
-        // keeps it open for the task's result turn. A failed turn answers with
-        // the engine's error, not a silent `end_turn` (#5357).
-        this.settleAnswer(run, answer);
-        // The engine runs a steered message as the turn after this one.
-        this.promoteQueued();
-        this.options.onTurnEnded?.();
-        return;
       }
       case 'prompt.submitted': {
         // Engine 2.10 forwards this event (2.9 dropped it): the engine has
@@ -1473,9 +1506,11 @@ export class SessionBridge {
         // right after turn.ended.
         if (this.deferred?.run === run) return;
         if (
-          this.options.holdForTaskResults === true &&
-          !('stopReason' in answer && answer.stopReason === 'cancelled') &&
-          this.awaitsResultTurn()
+          planPromptEnd({
+            cancelled: 'stopReason' in answer && answer.stopReason === 'cancelled',
+            holdForTaskResults: this.options.holdForTaskResults === true,
+            awaitsResultTurn: this.awaitsResultTurn(),
+          }) === 'task-hold'
         ) {
           this.deferred = { run, answer };
           this.settleWhenTasksDone();
@@ -1621,11 +1656,14 @@ export class SessionBridge {
         // may settle it. Other runs have no reason to outlive an idle status.
         if (
           event.status === 'idle' &&
-          run !== undefined &&
-          !run.settled &&
-          run.goal !== true &&
-          !this.awaitsResultTurn() &&
-          this.deferred === undefined
+          planIdleStatus({
+            present: run !== undefined,
+            settled: run?.settled === true,
+            goal: run?.goal === true,
+            awaitsResultTurn: this.awaitsResultTurn(),
+            held: this.deferred !== undefined || this.goalHold !== undefined,
+          }) === 'settle' &&
+          run !== undefined
         ) {
           this.settle(run, 'end_turn');
         }
@@ -1721,8 +1759,24 @@ export class SessionBridge {
       // Questions and other bookkeeping tasks are answered inside a live turn.
       if (info.kind !== 'process' && info.kind !== 'agent') return;
       this.backgroundTasks.add(taskId);
+      // The tool update that detaches a command normally carries the task id;
+      // this covers a task that started without one.
+      if (typeof info.parentToolCallId === 'string') {
+        this.toolCalls.bindTask(info.parentToolCallId, taskId);
+      }
       return;
     }
+    // The task's real outcome is the detached card's outcome: a terminal the
+    // tool's detach acknowledgment left open closes here, with the exit code
+    // the command actually returned.
+    this.toolCalls.finishTask(taskId, {
+      ...(typeof info.status === 'string' ? { status: info.status } : {}),
+      ...(typeof info.exitCode === 'number' ? { exitCode: info.exitCode } : {}),
+    });
+    // Only a process or an agent task owes the session a result turn; a
+    // question is answered inside the turn that asked it. Filtering here (and
+    // not only at start) keeps a bookkeeping task from holding a v1 run open.
+    if (info.kind !== 'process' && info.kind !== 'agent') return;
     this.backgroundTasks.delete(taskId);
     // The result turn starts at the next boundary, possibly in the same tick
     // as the turn end; remember it even if the notice arrives after.
@@ -1995,9 +2049,6 @@ export class SessionBridge {
     });
   }
 }
-
-/** Origin kinds that mean the user prompted the turn (skills and plugin commands included). */
-const USER_PROMPT_ORIGINS: ReadonlySet<string> = new Set(['user', 'skill_activation', 'plugin_command']);
 
 /** Whether the engine counts a prompt as an undo anchor (`turnUndo.ts`). */
 function isUndoAnchor(

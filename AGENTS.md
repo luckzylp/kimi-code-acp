@@ -8,6 +8,8 @@ An independent ACP agent for `@moonshot-ai/kimi-code`, built on the upstream SDK
   - `src/agent.ts` — ACP v1 surface: initialize, session lifecycle, prompt, cancel, config
   - `src/v2.ts` — ACP v2 draft (`@agentclientprotocol/sdk/experimental/v2/unstable`)
   - `src/session.ts` — run model, streaming, outbox, cancel
+  - `src/turn-ledger.ts` — pure turn-ownership decisions (adopt, hold, settle)
+  - `src/tool-calls.ts` — tool cards and their background-task lifecycle
   - `src/v2-updates.ts` — v1 update vocabulary → v2
 - `scripts/` — build, test, packaging (npm tarball + native executable) and the external TCK runner
 - `vendor/upstream/` — disposable upstream workspace (refreshed by `node scripts/upstream.mjs`)

@@ -21,6 +21,28 @@ import type { SessionNotification } from '@agentclientprotocol/sdk/unstable';
 
 type V2Update = Record<string, unknown>;
 
+/**
+ * The whole-entity update a v2 chunk must follow, or undefined for an update
+ * that is not a chunk. A v2 client rebuilds an entity from its chunks, so the
+ * entity itself has to exist first (ACP-RESUME-205); the empty form is the one
+ * that says "the chunks that follow build this from the beginning".
+ */
+const CHUNK_PRIMERS: Readonly<Record<string, string>> = {
+  user_message_chunk: 'user_message',
+  agent_message_chunk: 'agent_message',
+  agent_thought_chunk: 'agent_thought',
+};
+
+export function chunkPrimer(update: Record<string, unknown>): Record<string, unknown> | undefined {
+  const kind = update['sessionUpdate'];
+  if (typeof kind !== 'string') return undefined;
+  const whole = CHUNK_PRIMERS[kind];
+  if (whole === undefined) return undefined;
+  const messageId = update['messageId'];
+  if (typeof messageId !== 'string' || messageId.length === 0) return undefined;
+  return { sessionUpdate: whole, messageId, content: [] };
+}
+
 /** Translate one v1 notification into the v2 updates that replace it. */
 export function toV2Updates(notification: SessionNotification): V2Update[] {
   const update = notification.update as Record<string, unknown> & { sessionUpdate: string };

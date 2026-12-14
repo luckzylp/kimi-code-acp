@@ -243,7 +243,7 @@ One row per engine signal. "Entity" is what the client renders.
 | `tool.updated` | `tool_call_update` | tool card | status only |
 | command stdout (Bash/`AgentSwarm` member) | `tool_call_update._meta.terminal_output` | terminal pane in the card | display mirror, see Decision 3 |
 | `tool.result` | `tool_call_update` | tool card | `completed`/`failed`, preview content, restores any liveness title |
-| background task lifecycle | synthetic `task_<id>` card | tool card | kept `in_progress` until the task ends, display terminal when it produces output |
+| background task lifecycle | the detached tool's own card | tool card | a command the engine detached keeps its card `in_progress` and its display terminal open past the turn that started it; `background.task.terminated` closes it with the task's exit code (`src/tool-calls.ts`, `finishTask`) |
 | `TodoList` display block | `plan` | todo list | objective steps for a goal ride here |
 | goal state (`goal.updated`, `getGoal()`) | synthetic `goal_<id>` card + `plan` | tool card + todo list | card content: objective, status, turns, tokens, budget remaining, terminal reason |
 | `swarm_mode.enter/exit` | `current_mode_update` | mode picker | swarm is a mode from the client's point of view |

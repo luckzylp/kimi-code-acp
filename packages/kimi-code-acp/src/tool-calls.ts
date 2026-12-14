@@ -237,6 +237,9 @@ function stringifyArgs(args: unknown): string {
 /** Per-call state the projection needs across events. */
 interface TrackedCall {
   readonly acpId: string;
+  /** The engine's per-turn tool call id, for lookups that carry no turn. */
+  readonly engineId: string;
+  readonly turnId: number;
   readonly name: string;
   readonly title: string;
   readonly kind: ToolKind;
@@ -257,6 +260,12 @@ interface TrackedCall {
   liveTimer: ReturnType<typeof setTimeout> | undefined;
   exitCode: number | undefined;
   signal: string | undefined;
+  /**
+   * The background task this call was detached into. The tool ends with a
+   * detach acknowledgment while the task keeps running, so the card's terminal
+   * status belongs to the task, not to the tool result.
+   */
+  taskId: string | undefined;
   readonly startedAt: number;
   finished: boolean;
 }
@@ -273,7 +282,12 @@ export interface ToolCallsOptions {
 }
 
 export class ToolCalls {
+  /** Keyed by the ACP id (`turn:call`), so a provider that reuses ids cannot cross turns. */
   private readonly calls = new Map<string, TrackedCall>();
+  /** Latest call per engine tool-call id, for requests that carry no turn (an approval). */
+  private readonly byEngineId = new Map<string, TrackedCall>();
+  /** Calls detached into a background task, by task id, until the task ends. */
+  private readonly byTask = new Map<string, TrackedCall>();
   private readonly now: () => number;
 
   constructor(private readonly options: ToolCallsOptions) {
@@ -288,7 +302,7 @@ export class ToolCalls {
    * targets — a truncated title is not enough to judge (#5403).
    */
   pendingCall(toolCallId: string): ToolCallUpdate | undefined {
-    const call = this.calls.get(toolCallId);
+    const call = this.byEngineId.get(toolCallId);
     if (call === undefined) return undefined;
     const args = parseArgs(call.argsText);
     const content: ToolCallContent[] = [];
@@ -332,6 +346,8 @@ export class ToolCalls {
     const terminalId = this.options.shadowTerminals && kind === 'execute' && command !== undefined ? acpId : undefined;
     const call: TrackedCall = {
       acpId,
+      engineId: event.toolCallId,
+      turnId: event.turnId,
       name: event.name,
       title,
       kind,
@@ -349,10 +365,12 @@ export class ToolCalls {
       liveTimer: undefined,
       exitCode: undefined,
       signal: undefined,
+      taskId: undefined,
       startedAt: this.now(),
       finished: false,
     };
-    this.calls.set(event.toolCallId, call);
+    this.calls.set(acpId, call);
+    this.byEngineId.set(event.toolCallId, call);
 
     // A call with a display terminal carries the terminal and nothing else.
     // `content` in an update *replaces* the collection (ACP schema), so any
@@ -380,7 +398,7 @@ export class ToolCalls {
 
   /** Argument deltas, streamed coarsely — the started upgrade carries the full set. */
   delta(event: ToolCallDeltaEvent): void {
-    const call = this.calls.get(event.toolCallId);
+    const call = this.calls.get(acpToolCallId(event.turnId, event.toolCallId));
     if (call === undefined) return;
     call.argsText += event.argumentsPart ?? '';
     if (call.argsText.length - call.argsLengthAtFlush < ARG_GROWTH_CHARS) {
@@ -391,8 +409,14 @@ export class ToolCalls {
   }
 
   updated(event: ToolUpdatedEvent): void {
-    const call = this.calls.get(event.toolCallId);
+    const call = this.calls.get(acpToolCallId(event.turnId, event.toolCallId));
     if (call === undefined) return;
+    // A detached tool ends with an acknowledgment while its task keeps running:
+    // remember the binding before the result arrives, and never let this
+    // update reach a terminal status. The card follows the task from here.
+    if (event.detached === true && typeof event.taskId === 'string' && event.taskId.length > 0) {
+      this.bindTask(event.toolCallId, event.taskId);
+    }
     const task = event.fields['task'];
     if (typeof task === 'object' && task !== null) {
       const record = task as Record<string, unknown>;
@@ -416,50 +440,121 @@ export class ToolCalls {
       update: {
         sessionUpdate: 'tool_call_update',
         toolCallId: call.acpId,
-        status: acpStatus(event.status),
+        status: call.taskId === undefined ? acpStatus(event.status) : 'in_progress',
         ...(event.detached ? { _meta: { detached: true } } : {}),
       },
     });
   }
 
   result(event: ToolResultEvent): void {
-    const call = this.calls.get(event.toolCallId);
-    if (call === undefined) return;
+    const call = this.calls.get(acpToolCallId(event.turnId, event.toolCallId));
+    if (call === undefined || call.finished) return;
+    if (call.taskId !== undefined) {
+      // The tool ended, but its task did not: the card and the terminal stay
+      // open until the task itself ends. The output of this result has already
+      // streamed through `tool.updated`, so appending it here would repeat it.
+      this.flushArgs(call);
+      this.flushTerminal(call);
+      this.emit({
+        sessionId: this.options.sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: call.acpId,
+          status: 'in_progress',
+          _meta: { detached: true },
+        },
+      });
+      return;
+    }
+    // Same replacement rule: a terminal card keeps its terminal, and the
+    // output arrives through `_meta.terminal_output`; a card without one gets
+    // the result as text (fenced for a command, so it reads like the command).
+    const content =
+      call.terminalId === undefined ? resultContent(event.output, { codeBlock: call.kind === 'execute' }) : [];
+    this.finishCall(call, event.isError === true ? 'failed' : 'completed', {
+      content,
+      rawOutput: event.output,
+      exitCode: call.exitCode ?? (event.isError === true ? 1 : 0),
+    });
+  }
+
+  /**
+   * Bind a call to the background task it was detached into. Called from the
+   * tool update that carries the detach, and again from the task's start event
+   * (`parentToolCallId`) for a task that never went through one.
+   */
+  bindTask(toolCallId: string, taskId: string): void {
+    const call = this.byEngineId.get(toolCallId);
+    if (call === undefined || call.finished) return;
+    if (call.taskId === taskId) return;
+    if (call.taskId !== undefined) this.byTask.delete(call.taskId);
+    call.taskId = taskId;
+    this.byTask.set(taskId, call);
+  }
+
+  /**
+   * The background task behind a card ended: this is the card's real outcome.
+   * A terminal card closes with the task's exit code; a card without one just
+   * takes its final status.
+   */
+  finishTask(taskId: string, info: { readonly status?: string; readonly exitCode?: number | null }): void {
+    const call = this.byTask.get(taskId);
+    if (call === undefined || call.finished) return;
+    const exitCode = typeof info.exitCode === 'number' ? info.exitCode : undefined;
+    const failed = info.status !== undefined && info.status !== 'completed'
+      ? true
+      : exitCode !== undefined && exitCode !== 0;
+    this.finishCall(call, failed ? 'failed' : 'completed', {
+      ...(exitCode === undefined ? {} : { exitCode }),
+    });
+  }
+
+  /**
+   * Emit a card's one terminal update and forget the call. Every path that
+   * ends a card goes through here, so a late event cannot overwrite it.
+   */
+  private finishCall(
+    call: TrackedCall,
+    status: 'completed' | 'failed',
+    options: {
+      readonly content?: ToolCallContent[];
+      readonly rawOutput?: unknown;
+      readonly exitCode?: number | null;
+    } = {},
+  ): void {
+    if (call.finished) return;
     this.flushArgs(call);
     this.flushTerminal(call);
     // The result replaces the card's content; live output stops here so a late
     // chunk cannot overwrite the finished result with a partial stream.
     this.endLiveOutput(call);
-    const status: ToolCallStatus = event.isError === true ? 'failed' : 'completed';
+    const exitCode = options.exitCode ?? call.exitCode ?? (status === 'failed' ? 1 : 0);
     const meta =
       call.terminalId === undefined
         ? {}
         : {
             terminal_exit: {
               terminal_id: call.terminalId,
-              exit_code: call.exitCode ?? (event.isError === true ? 1 : 0),
+              exit_code: exitCode,
               signal: call.signal ?? null,
             },
           };
-    // Same replacement rule: a terminal card keeps its terminal, and the
-    // output arrives through `_meta.terminal_output`; a card without one gets
-    // the result as text (fenced for a command, so it reads like the command).
-    const content =
-      call.terminalId === undefined ? resultContent(event.output, { codeBlock: call.kind === 'execute' }) : [];
     this.emit({
       sessionId: this.options.sessionId,
       update: {
         sessionUpdate: 'tool_call_update',
         toolCallId: call.acpId,
         status,
-        ...(content.length === 0 ? {} : { content }),
-        rawOutput: event.output,
+        ...(options.content === undefined || options.content.length === 0 ? {} : { content: options.content }),
+        ...(options.rawOutput === undefined ? {} : { rawOutput: options.rawOutput }),
         ...(Object.keys(meta).length === 0 ? {} : { _meta: meta }),
       },
     });
     call.finished = true;
     this.clear(call);
-    this.calls.delete(event.toolCallId);
+    this.calls.delete(call.acpId);
+    if (this.byEngineId.get(call.engineId) === call) this.byEngineId.delete(call.engineId);
+    if (call.taskId !== undefined && this.byTask.get(call.taskId) === call) this.byTask.delete(call.taskId);
   }
 
   /**
@@ -468,32 +563,13 @@ export class ToolCalls {
    * composer disabled — until every call reaches a terminal status.
    */
   settleTurn(turnId: number, status: 'completed' | 'failed'): void {
-    for (const [toolCallId, call] of this.calls) {
-      if (call.finished || !call.acpId.startsWith(`${turnId}:`)) continue;
-      this.flushArgs(call);
-      this.flushTerminal(call);
-      call.finished = true;
-      const meta =
-        call.terminalId === undefined
-          ? {}
-          : {
-              terminal_exit: {
-                terminal_id: call.terminalId,
-                exit_code: call.exitCode ?? (status === 'failed' ? 1 : 0),
-                signal: call.signal ?? null,
-              },
-            };
-      this.emit({
-        sessionId: this.options.sessionId,
-        update: {
-          sessionUpdate: 'tool_call_update',
-          toolCallId: call.acpId,
-          status,
-          ...(Object.keys(meta).length === 0 ? {} : { _meta: meta }),
-        },
-      });
-      this.clear(call);
-      this.calls.delete(toolCallId);
+    for (const call of [...this.calls.values()]) {
+      if (call.finished || call.turnId !== turnId) continue;
+      // A detached command's card belongs to its task, not to the turn: the
+      // task outlives the turn, so closing the card here would mark a still
+      // running command completed (or failed) the moment its turn ended.
+      if (call.taskId !== undefined) continue;
+      this.finishCall(call, status);
     }
   }
 
@@ -501,6 +577,8 @@ export class ToolCalls {
   dispose(): void {
     for (const call of this.calls.values()) this.clear(call);
     this.calls.clear();
+    this.byEngineId.clear();
+    this.byTask.clear();
   }
 
   private clear(call: TrackedCall): void {

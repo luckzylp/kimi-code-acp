@@ -20,14 +20,15 @@ advertised** — the capability flag is never set, so a client does not call it;
 | `logout` | implemented | `src/agent.ts` |
 | `providers/list`, `providers/set`, `providers/disable` | list implemented, mutation rejected | v1 **and** v2 serve `providers/list` from the engine's config; set/disable answer `invalidParams` because the engine exposes no safe live provider write |
 | `session/new` | implemented | `src/agent.ts` — `additionalDirectories`; `mcpServers` become session-local engine servers whose tools reach the model |
-| `session/load` | implemented | resume + replay in `src/replay.ts`; `mcpServers` are connected before the resumed session starts |
+| `session/load` | implemented | resume + replay in `src/replay.ts`; a session this process still holds is reloaded from its journal, and a session that cannot be replayed says so (notice + error log) instead of answering an empty history; `mcpServers` are connected before the resumed session starts |
 | `session/resume` | implemented | bind without replay; `mcpServers` honoured
 | `session/fork` | implemented | `harness.forkSession`; `mcpServers` honoured; a valid `cursorId` forks at the turn before that user message (`turnIndex`), and a cursor with no forkable turn boundary is rejected with `-32602` instead of falling back to a whole-session fork |
 | `session/list` | implemented | `harness.listSessions`; it never paginates, so any `cursor` is unissued and rejected with `-32602` |
 | `session/delete` | implemented | `harness.deleteSession`; deleting a session that is already gone succeeds silently |
-| `session/close` | implemented | disposes the bridge |
+| `session/close` | implemented | disposes the bridge and releases the engine session, so a later `session/load` resumes from disk and replays its history |
 | `session/set_mode` | implemented | default / plan / auto / yolo → planMode + permission; the picker also follows the engine when it moves the mode itself — approving a reviewed plan, a slash command in another client, a restored session (`agent.status.updated`) |
-| `session/set_config_option` | implemented | model, thinking, mode; the model select is grouped by `models.*.provider`; each option is named by `display_name` (falling back to `model`) |
+| `session/set_config_option` | implemented | model, thinking, mode; the model select is grouped by `models.*.provider`; each option is named by `display_name` (falling back to `model`); a rejected change republishes the engine's actual options |
+| `session/set_model` | implemented | the pre-config-option spelling, answered as `set_config_option {configId: "model"}` (same session, same history) |
 | `session/prompt` | implemented | run model, text/image/resource blocks. A turn that fails after it started answers with a JSON-RPC error — `authRequired` for a sign-in problem, otherwise `-32603` with the engine's code in `data.code` — instead of a silent `end_turn`; a response the provider's content filter blocked stays `refusal`, and a turn that fails after `session/cancel` stays `cancelled` (`src/turn-end.ts`) |
 | `session/cancel` | implemented | cancels the run, including a pending permission dialog |
 | `$/cancel_request` | implemented | the SDK aborts the request signal; the handler cancels the run |
@@ -66,7 +67,7 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 | `auth/login`, `auth/logout` | implemented | device-code flow / logout |
 | `mcp/message` | implemented | ACP-transport MCP servers (`type: "acp"`, `serverId`) are tunnelled through `McpOverAcpCaller`: the engine talks stdio to `kimi-code-acp mcp-bridge`, whose socket is bridged to `mcp/message` requests; server-initiated notifications reach the engine through the caller's request-scoped handler. Client-declared stdio/HTTP servers work directly |
 | `nes/*`, `document/*` | not advertised / ignored | editor features a chat agent does not use |
-| updates | translated | message chunks, `tool_call_update`, `terminal_update`, `terminal_output_chunk`, `plan_update`, commands (v2 `type: "command"` entries), config/info/usage passthrough, `state_update` from the run model; unknown kinds dropped |
+| updates | translated | message chunks (each message primed by its whole-entity update first), `tool_call_update`, `terminal_update`, `terminal_output_chunk`, `plan_update`, commands (v2 `type: "command"` entries), config/info/usage passthrough, `state_update` from the run model; unknown kinds dropped |
 
 ### v2 draft surface (2.13)
 
@@ -122,7 +123,7 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 | `agent_message_chunk` | implemented | coalesced (32 chars / 100 ms), one `messageId` per message; system notices for compaction and engine errors |
 | `agent_thought_chunk` | implemented | same coalescing |
 | `tool_call` | implemented | title, kind, status, `rawInput`, diff content, readable-file locations, `_meta.terminal_info` |
-| `tool_call_update` | implemented | streamed arguments, status, result preview, `rawOutput`, `_meta.terminal_output` / `terminal_exit`. A card with **no** terminal streams what its tool prints while it runs — the latest 50,000 characters, prefixed `[…truncated]` once output was cut, at most one update per 250 ms per call — instead of showing output only when the tool ends |
+| `tool_call_update` | implemented | streamed arguments, status, result preview, `rawOutput`, `_meta.terminal_output` / `terminal_exit`. A command detached into a background task keeps its card `in_progress` — and its terminal open — past the turn that started it; `background.task.terminated` closes it with the task's exit code. A card with **no** terminal streams what its tool prints while it runs — the latest 50,000 characters, prefixed `[…truncated]` once output was cut, at most one update per 250 ms per call — instead of showing output only when the tool ends |
 | `plan` | implemented | from the engine's `TodoList` display; an emptied list clears it, and an `in_progress` item is closed when the session goes idle; replayed from history |
 | `available_commands_update` | implemented | only commands with no native ACP surface: goal, swarm, tower, compact, status, usage, title, undo, tasks, mcp, init, plus session skills — a skill is advertised as `$name` (Codex's spelling) so the menu tells it apart from the product's own `/commands`. A prompt may invoke it as `$name args` or `/$name args`; a bare `/name` still activates a skill of that name, so prompts written before the `$` form keep working. `/model`, `/effort`, `/plugins`, `/permission`, `/logout`, `/help`, `/plan`, `/yolo`, `/auto` and plugin commands are removed entirely — model/effort and modes live in the config pickers and `session/set_mode`, logout is the ACP `logout` request, help is the client's own; `/add-dir` stays callable but hidden |
 | `current_mode_update` | implemented | `session/set_mode` and the engine's own status changes (see `session/set_mode`); a mode the client already shows is not repeated |

@@ -138,7 +138,7 @@ import {
   type RewindRequest,
   type RewindResponse,
 } from './rewind';
-import { toV2Updates } from './v2-updates';
+import { chunkPrimer, toV2Updates } from './v2-updates';
 import {
   parseSteerRequest,
   STEER_METHOD,
@@ -319,6 +319,7 @@ export function createAgentApp(
       unsubscribeRequest(state, context.params),
     )
     .onRequest('session/set_config_option', (context) => setConfigOption(state, context.params))
+    .onRequest(SET_MODEL_METHOD, parseSetSessionModel, (context) => setSessionModel(state, context.params))
     .onRequest('session/prompt', (context) => prompt(state, context.params, context.signal))
     .onNotification('session/cancel', (context) => {
       cancel(state, context.params);
@@ -712,6 +713,8 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
     }
     state.v2PromptKeys.set(session.id, keys);
   }
+  /** Message ids whose v2 whole-entity update has been sent. */
+  const v2Primed = new Set<string>();
   let entry: SessionEntry | undefined;
   const bridge = new SessionBridge({
     sessionId: session.id,
@@ -745,8 +748,11 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
       if (state.protocol === 2) {
         const liveV2 = state.v2Client;
         if (liveV2 === undefined) return;
-        // ACP v2: translate the v1 update vocabulary into v2 updates.
+        // ACP v2: translate the v1 update vocabulary into v2 updates. A chunk
+        // must follow a whole-entity update for its id, so the first chunk of
+        // a message primes it (ACP-RESUME-205); later chunks append to it.
         for (const update of toV2Updates(notification)) {
+          await primeV2Entity(liveV2, notification.sessionId, update, v2Primed);
           await liveV2.notify('session/update', { sessionId: notification.sessionId, update });
         }
         return;
@@ -790,6 +796,31 @@ function scheduleSurfaceUpdates(entry: SessionEntry): void {
   }, 0);
 }
 
+/**
+ * Send the whole-entity update a v2 chunk needs before the chunk itself.
+ *
+ * A v2 client rebuilds an entity from its chunks, so the entity must exist
+ * first; the empty form is what says the chunks build it from the beginning.
+ * Bounded because a long session has many messages.
+ */
+async function primeV2Entity(
+  client: V2ClientLike,
+  sessionId: string,
+  update: Record<string, unknown>,
+  primed: Set<string>,
+): Promise<void> {
+  const primer = chunkPrimer(update);
+  if (primer === undefined) return;
+  const key = `${String(primer['sessionUpdate'])}:${String(primer['messageId'])}`;
+  if (primed.has(key)) return;
+  if (primed.size >= 4_096) {
+    const oldest = primed.values().next().value;
+    if (oldest !== undefined) primed.delete(oldest);
+  }
+  primed.add(key);
+  await client.notify('session/update', { sessionId, update: primer });
+}
+
 /** Built-in commands + plugin commands + skills, as ACP advertises them. */
 async function availableCommands(session: KimiSession): Promise<AvailableCommand[]> {
   let skills: AvailableCommand[] = [];
@@ -818,23 +849,37 @@ export function skillCommandName(name: string): string {
  */
 export async function loadSession(state: AgentState, params: LoadSessionRequest): Promise<LoadSessionResponse> {
   const harness = await harnessOf(state);
-  let session: Awaited<ReturnType<KimiHarness['resumeSession']>>;
-  try {
-    session = await harness.resumeSession({
-      id: params.sessionId,
-      replayTurnLimit: 200,
-      ...(params.additionalDirectories === undefined || params.additionalDirectories.length === 0
-        ? {}
-        : { additionalDirs: params.additionalDirectories }),
-    });
-  } catch (error) {
-    if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
-    throw error;
+  const live = state.sessions.get(params.sessionId);
+  let session: KimiSession;
+  let records: ReplayRecord[];
+  let skippedReplay = false;
+  if (live !== undefined) {
+    // The session is already bound in this process. `resumeSession` would hand
+    // back this very handle, whose creation-time resume state carries no
+    // replay; replaying from it sends the client an empty history and its
+    // thread looks new while the session id is unchanged.
+    session = live.session;
+    const replay = await replayOfLiveSession(live);
+    records = replay.records;
+    skippedReplay = replay.skipped;
+  } else {
+    try {
+      session = await harness.resumeSession({
+        id: params.sessionId,
+        replayTurnLimit: 200,
+        ...(params.additionalDirectories === undefined || params.additionalDirectories.length === 0
+          ? {}
+          : { additionalDirs: params.additionalDirectories }),
+      });
+    } catch (error) {
+      if (isSessionNotFoundError(error)) throw RequestError.sessionNotFound(params.sessionId);
+      throw error;
+    }
+    await attachClientMcpServers(session, params.mcpServers ?? []);
+    records = (session.getResumeState()?.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
   }
-  await attachClientMcpServers(session, params.mcpServers ?? []);
   const entry = await registerSession(state, session);
   keepExistingTitle(entry);
-  const records = (session.getResumeState()?.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
   entry.bridge.mergeTurnIndexes(replayedTurnIndexByMessageId(records));
   // `/title` generates from the session's own prompt, which a restored session
   // no longer has in memory: the replay carries it. Normalized here so every
@@ -858,8 +903,87 @@ export async function loadSession(state: AgentState, params: LoadSessionRequest)
   if (title !== undefined) await entry.bridge.publishSessionInfo(title);
   const { configOptions, modes } = await surface(state, session);
   scheduleSurfaceUpdates(entry);
-  log.info('acp: session loaded', { version: VERSION, sessionId: params.sessionId, records: records.length });
+  await reportReplayDiagnostics(entry, records, { skippedReplay });
+  log.info('acp: session loaded', {
+    version: VERSION,
+    sessionId: params.sessionId,
+    records: records.length,
+    live: live !== undefined,
+  });
   return { configOptions, modes };
+}
+
+/**
+ * The replay of a session this process already holds.
+ *
+ * Its handle was created rather than resumed, so its resume state has no
+ * replay; the journal is re-read instead. `reloadSession` refuses while a turn
+ * runs, and answering with an empty replay would wipe the client's transcript,
+ * so that case is reported through the bridge rather than passed off as a
+ * successful load.
+ */
+async function replayOfLiveSession(
+  entry: SessionEntry,
+): Promise<{ records: ReplayRecord[]; skipped: boolean }> {
+  // Reloading closes and resumes the engine session, which would kill a
+  // running command. A load must not do that, so live work wins over a replay.
+  if (entry.bridge.hasLiveWork()) {
+    log.warn('acp: session/load while the live session has work; history not replayed', {
+      sessionId: entry.session.id,
+    });
+    await entry.bridge.notify(
+      'warning',
+      'History not replayed',
+      'The session is busy, so its transcript was not replayed. Its context and running work are intact.',
+    );
+    return { records: [], skipped: true };
+  }
+  const summary = await entry.session.reloadSession();
+  return { records: (summary.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[], skipped: false };
+}
+
+/**
+ * Surface what the engine said about the replay, and never let an empty replay
+ * of a conversation that has history pass as a successful load: the client
+ * would blank its thread while the session id stayed the same.
+ */
+async function reportReplayDiagnostics(
+  entry: SessionEntry,
+  records: readonly ReplayRecord[],
+  options: { readonly skippedReplay?: boolean } = {},
+): Promise<void> {
+  const resumed = entry.session.getResumeState();
+  const main = resumed?.agents?.['main'];
+  const warning = resumed?.warning ?? main?.replayWarning;
+  if (typeof warning === 'string' && warning.length > 0) {
+    log.warn('acp: session history warning', { sessionId: entry.session.id, warning });
+    await entry.bridge.notify('warning', 'Session history warning', warning);
+  }
+  if (typeof main?.replayError === 'string' && main.replayError.length > 0) {
+    log.error('acp: session history could not be read', {
+      sessionId: entry.session.id,
+      error: main.replayError,
+    });
+    await entry.bridge.notify('error', 'Session history could not be read', main.replayError);
+  }
+  // A skipped replay was already reported where it was decided; do not add a
+  // second notice for the same load.
+  if (records.length > 0 || options.skippedReplay === true) return;
+  const turned =
+    main?.userTurnCount !== undefined
+      ? main.userTurnCount > 0
+      : entry.session.summary?.lastPrompt !== undefined;
+  if (!turned) return;
+  log.error('acp: session loaded with an empty replay', {
+    sessionId: entry.session.id,
+    userTurns: main?.userTurnCount ?? null,
+    hasStoredPrompt: entry.session.summary?.lastPrompt !== undefined,
+  });
+  await entry.bridge.notify(
+    'warning',
+    'History could not be replayed',
+    'The session is intact and its next prompt keeps the full context, but its transcript came back empty.',
+  );
 }
 
 /** `session/resume`: bind the engine session without replaying history. */
@@ -955,6 +1079,20 @@ export async function closeSession(state: AgentState, params: CloseSessionReques
     stopTitleGeneration(entry);
     await entry.bridge.dispose();
     state.sessions.delete(params.sessionId);
+    // Release the engine handle too. A handle left open stays in the SDK's
+    // active-session map, and a later `session/load` gets it back instead of
+    // resuming from disk: its creation-time resume state carries no replay, so
+    // the client is sent an empty history and its thread looks new (the
+    // session id is unchanged, which is what made this look like a new
+    // session rather than a failed load).
+    try {
+      await entry.session.close();
+    } catch (error) {
+      log.warn('acp: failed to close the engine session', {
+        sessionId: params.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   await closeMcpBridges(state, params.sessionId);
   return {};
@@ -1031,7 +1169,52 @@ async function applyMode(session: KimiSession, modeId: 'default' | 'plan' | 'aut
   await session.setPermission(toggles.permission);
 }
 
-/** `session/set_config_option`: model, thinking level, or mode. */
+/** `session/set_model`: the pre-config-option model switch some clients still send. */
+export const SET_MODEL_METHOD = 'session/set_model';
+
+interface SetSessionModelParams {
+  readonly sessionId: string;
+  readonly modelId: string;
+}
+
+function parseSetSessionModel(params: unknown): SetSessionModelParams {
+  const record = (params ?? {}) as Record<string, unknown>;
+  if (typeof record['sessionId'] !== 'string' || typeof record['modelId'] !== 'string') {
+    throw RequestError.invalidParams(params, 'session/set_model expects { sessionId, modelId }');
+  }
+  return { sessionId: record['sessionId'], modelId: record['modelId'] };
+}
+
+/**
+ * Apply a model switch for a client that speaks `session/set_model`.
+ *
+ * It is the same write as `set_config_option {configId: "model"}` — one
+ * session, one history — and exists because Zed removed the method late
+ * (zed#58308) while other clients still call it. Answering `-32601` made those
+ * clients fall back to opening a new session to change models.
+ */
+export async function setSessionModel(
+  state: AgentState,
+  params: SetSessionModelParams,
+): Promise<Record<string, never>> {
+  await setConfigOption(state, {
+    sessionId: params.sessionId,
+    configId: 'model',
+    value: params.modelId,
+  } as SetSessionConfigOptionRequest);
+  // The pre-config-option response is empty (upstream answers `{}`); the picker
+  // learns the new value from the `config_option_update` the write publishes.
+  return {};
+}
+
+/**
+ * `session/set_config_option`: model, thinking level, or mode — the only place
+ * the session's configuration is written.
+ *
+ * The response and the `config_option_update` are built from the engine's own
+ * status after the write, and a rejected write still republishes it: the client
+ * must never keep showing a value the engine does not have.
+ */
 export async function setConfigOption(
   state: AgentState,
   params: SetSessionConfigOptionRequest,
@@ -1040,24 +1223,49 @@ export async function setConfigOption(
   if (entry === undefined) throw RequestError.sessionNotFound(params.sessionId);
   const configId = params.configId;
   const value = typeof params.value === 'string' ? params.value : String(params.value);
-  if (configId === 'model') {
-    await applyConfigValue(() => entry.session.setModel(value));
-  } else if (configId === 'thinking') {
-    await applyConfigValue(() => entry.session.setThinking(value as never));
-  } else if (configId === 'mode') {
-    if (!isAcpModeId(value)) throw RequestError.invalidParams(undefined, `unknown mode: ${value}`);
-    await applyMode(entry.session, value);
-    await entry.bridge.publishMode(value);
-  } else {
-    throw RequestError.invalidParams(undefined, `unknown config option: ${configId}`);
+  const before = await surface(state, entry.session).then(
+    ({ configOptions }) => configOptions,
+    () => undefined,
+  );
+  try {
+    if (configId === 'model') {
+      await applyConfigValue(() => entry.session.setModel(value));
+    } else if (configId === 'thinking') {
+      await applyConfigValue(() => entry.session.setThinking(value as never));
+    } else if (configId === 'mode') {
+      if (!isAcpModeId(value)) throw RequestError.invalidParams(undefined, `unknown mode: ${value}`);
+      await applyMode(entry.session, value);
+      await entry.bridge.publishMode(value);
+    } else {
+      throw RequestError.invalidParams(undefined, `unknown config option: ${configId}`);
+    }
+  } catch (error) {
+    await republishConfig(state, entry).catch(() => undefined);
+    throw error;
   }
-  const { configOptions } = await surface(state, entry.session);
-  await entry.bridge.post({
+  const configOptions = await republishConfig(state, entry);
+  log.info('acp: config changed', {
     sessionId: params.sessionId,
-    update: { sessionUpdate: 'config_option_update', configOptions },
+    option: configId,
+    from: before?.find((option) => option.id === configId)?.currentValue ?? null,
+    to: configOptions.find((option) => option.id === configId)?.currentValue ?? null,
+    // A switch while a turn is live applies to the next model request; the
+    // field is here so a report of "the model changed mid-answer" can be told
+    // from a switch on an idle session.
+    turnActive: entry.bridge.isBusy(),
   });
   void entry.bridge.emitUsage();
   return { configOptions };
+}
+
+/** Read the pickers and push them to the client; the one config write path. */
+async function republishConfig(state: AgentState, entry: SessionEntry): Promise<SessionConfigOption[]> {
+  const { configOptions } = await surface(state, entry.session);
+  await entry.bridge.post({
+    sessionId: entry.session.id,
+    update: { sessionUpdate: 'config_option_update', configOptions },
+  });
+  return configOptions;
 }
 
 /**

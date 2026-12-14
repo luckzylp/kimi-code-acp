@@ -12,6 +12,42 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+### Added
+
+- `session/set_model` is answered as an alias of `session/set_config_option`
+  with `configId: "model"`. Clients that still call it (Zed removed it in
+  zed#58308) no longer get `-32601` and fall back to opening a new session to
+  change models.
+
+### Changed
+
+- `session/load` of a session this process still holds replays its history from
+  the journal (`reloadSession`) instead of the live handle's empty resume state,
+  and a busy session reports that its history was not replayed rather than
+  passing an empty replay off as a successful load.
+- The engine's replay warnings and errors (`replayWarning` / `replayError`) are
+  surfaced as notices, and a load that replays nothing for a conversation with
+  history is logged as an error, not treated as success.
+- A model, thinking or mode change is logged (`acp: config changed`), and a
+  rejected change republishes the engine's actual config options so the picker
+  never shows a value the engine does not have.
+- A detached command's tool card follows its background task: the turn ending no
+  longer closes the card, its output keeps streaming, and the card ends with the
+  exit code `background.task.terminated` reports.
+
+### Fixed
+
+- v2 sessions send a message's whole-entity update (`user_message`,
+  `agent_message`, `agent_thought`) before its first chunk, so a replayed
+  history arrives in an order a v2 client can rebuild from (ACP-RESUME-205).
+  The first replay that exposed it was the one `session/load` started
+  producing after the close fix above.
+- `session/close` releases the engine session. A handle left open stayed in the
+  SDK's active-session map, so a later `session/load` got it back with an empty
+  resume state and replayed no history: reopening a thread after a close — what
+  a client does when it rebuilds one, for example around a model switch — showed
+  an empty conversation while the session id stayed the same.
+
 ## [0.42.0] - 2026-12-10
 
 ### Changed
