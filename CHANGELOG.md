@@ -12,6 +12,8 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-14
+
 ### Added
 
 - `session/set_model` is answered as an alias of `session/set_config_option`
