@@ -474,7 +474,9 @@ export class SessionBridge {
   /** Settle the run holding this session for a goal, if there is one. */
   private settleGoalRun(reason: StopReason): void {
     const run = this.run;
-    if (run !== undefined && run.goal === true && !run.settled) this.settle(run, reason);
+    if (run === undefined || run.goal !== true || run.settled) return;
+    const answer = this.goalHold?.run === run ? this.goalHold.answer : { stopReason: reason };
+    this.settleAnswer(run, answer);
   }
 
   /** A cancelled run's turn started after all: stop it, unless a live run owns the session. */
@@ -765,10 +767,16 @@ export class SessionBridge {
       return Promise.reject(new Error('a run is already in progress in this session'));
     }
     return new Promise<StopReason>((resolve, reject) => {
+      // Name the prompt ourselves: the SDK's prompt() returns void, so an id
+      // assigned by the engine would never reach the run, and a prompt that
+      // fails or is blocked before its turn starts could only be settled by
+      // its `prompt.completed` event — which matches on that id.
+      const promptId = options.promptId ?? randomUUID();
       const run: Run = {
         resolve,
         reject,
         settled: false,
+        promptId,
         ...(options.goal === true ? { goal: true } : {}),
         ...(this.turnActive && this.activeTurnId !== undefined ? { skipTurnId: this.activeTurnId } : {}),
         ...(options.onFirstTurnText === undefined ? {} : { onFirstTurnText: options.onFirstTurnText }),
@@ -776,12 +784,8 @@ export class SessionBridge {
       this.run = run;
       const submission =
         skill === undefined
-          ? this.options.session.prompt(input as string | PromptPart[], {
-              ...(options.promptId === undefined ? {} : { promptId: options.promptId }),
-            })
-          : this.options.session.promptWithSkills(input as string | PromptPart[], [skill], {
-              ...(options.promptId === undefined ? {} : { promptId: options.promptId }),
-            });
+          ? this.options.session.prompt(input as string | PromptPart[], { promptId })
+          : this.options.session.promptWithSkills(input as string | PromptPart[], [skill], { promptId });
       submission.then(
         (accepted) => {
           if (typeof accepted?.promptId === 'string') this.bindPromptId(run, accepted.promptId);
@@ -1573,8 +1577,8 @@ export class SessionBridge {
         return;
       }
       case 'goal.updated': {
-        const snapshot = event.snapshot as GoalSnapshotLike | null | undefined;
-        if (snapshot === null || snapshot === undefined) {
+        const rawSnapshot = event.snapshot as GoalSnapshotLike | null | undefined;
+        if (rawSnapshot === null || rawSnapshot === undefined) {
           this.settleGoalRun('end_turn');
           if (this.goalId !== undefined) {
             void this.outbox.push(goalCleared(this.options.sessionId, this.goalId, 'Goal cleared.'));
@@ -1583,6 +1587,14 @@ export class SessionBridge {
           void this.publishAirGoal(null);
           return;
         }
+        // A lifecycle change emitted from inside another event's dispatch is
+        // built from the state before its own GoalUpdate applies: the change
+        // carries the intended status, the snapshot still says `active`.
+        const change = (event as { readonly change?: { readonly status?: GoalSnapshotLike['status'] } }).change;
+        const snapshot =
+          change?.status !== undefined && change.status !== rawSnapshot.status
+            ? { ...rawSnapshot, status: change.status }
+            : rawSnapshot;
         void this.publishAirGoal(snapshot);
         // The goal is no longer working: the run that was waiting for it is
         // done. `active` keeps waiting, and a continuation turn ends into the

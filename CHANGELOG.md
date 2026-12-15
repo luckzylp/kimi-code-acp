@@ -12,6 +12,17 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+### Fixed
+
+- A v1 prompt now carries an adapter-generated prompt id, so the engine's
+  `prompt.completed` (a prompt that fails or is blocked before a turn starts)
+  settles the pending request instead of being dismissed as another run's,
+  leaving the editor on Generating with Stop indefinitely.
+- A goal lifecycle event built while another event is dispatching carries the
+  intended `change.status` while its snapshot still says `active`; the adapter
+  now uses the change status, so a provider-error pause settles the held
+  prompt and updates the goal card to `paused`.
+
 ## [0.44.0] - 2026-12-14
 
 ### Added

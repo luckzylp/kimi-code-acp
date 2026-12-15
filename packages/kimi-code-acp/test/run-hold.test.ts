@@ -355,23 +355,26 @@ describe('a run and the background work its turn started', () => {
     expect(bridge.isBusy()).toBe(false);
   });
 
-  it('decides a turn that started before the cancelled run\'s id was known', async () => {
-    let accept!: (value: { promptId: string }) => void;
+  it('stops the turn of a cancelled run while its prompt submission is still pending', async () => {
+    let finish!: () => void;
+    let submittedId: string | undefined;
     const { bridge, emit, calls } = bridgeWith({
-      prompt: () =>
-        new Promise<{ promptId: string }>((resolve) => {
-          accept = resolve;
-        }),
+      prompt: (_input: unknown, options?: { promptId?: string }) => {
+        submittedId = options?.promptId;
+        return new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      },
     });
     const first = observe(bridge.prompt('do it') as Promise<string>);
     bridge.cancel();
     await sleep(5);
     expect(first.reason).toBe('cancelled');
-    emit(turnStarted(1, { kind: 'user' }, 'prompt_late'));
-    expect(calls.cancel).toBe(1); // not known yet whose turn this is
-    accept({ promptId: 'prompt_late' });
+    expect(typeof submittedId).toBe('string');
+    emit(turnStarted(1, { kind: 'user' }, submittedId));
     await sleep(5);
     expect(calls.cancel).toBe(2);
+    finish();
   });
 
   it('stops a steered prompt\'s turn that the engine keeps for after the cancel', async () => {
@@ -420,32 +423,30 @@ describe('a run and the background work its turn started', () => {
     expect(calls.cancel).toBe(0);
   });
 
-  it('keeps every turn that starts while the cancelled id is unknown, and stops the right one', async () => {
-    let accept!: (value: { promptId: string }) => void;
+  it('stops only the cancelled prompt\'s turn among the turns that follow the cancel', async () => {
+    let finish!: () => void;
+    let submittedId: string | undefined;
     const { bridge, emit, calls } = bridgeWith({
-      prompt: () =>
-        new Promise<{ promptId: string }>((resolve) => {
-          accept = resolve;
-        }),
+      prompt: (_input: unknown, options?: { promptId?: string }) => {
+        submittedId = options?.promptId;
+        return new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      },
     });
     const first = observe(bridge.prompt('do it') as Promise<string>);
     bridge.cancel();
     await sleep(5);
     expect(first.reason).toBe('cancelled');
-    // The cancelled prompt's turn starts, then another unowned turn does (an
-    // injected `_session/steering` message). Neither id is known to be the
-    // cancelled one yet, so both are kept; the first of them is the orphan.
-    emit(turnStarted(1, { kind: 'user' }, 'prompt_cancelled'));
+    // The cancelled prompt's turn starts after the cancel; it is the orphan.
+    emit(turnStarted(1, { kind: 'user' }, submittedId));
+    expect(calls.cancel).toBe(2);
+    // Another unowned turn (an injected `_session/steering` message) is left
+    // alone: its id is not the cancelled prompt's.
     emit(turnStarted(2, { kind: 'user' }, 'prompt_injected'));
-    expect(calls.cancel).toBe(1);
-    accept({ promptId: 'prompt_cancelled' });
     await sleep(5);
     expect(calls.cancel).toBe(2);
-    // The injected turn is not the cancelled one: a second id arriving must not
-    // stop it, and the remembered set is cleared once the id is resolved.
-    emit(turnStarted(3, { kind: 'user' }, 'prompt_injected'));
-    await sleep(5);
-    expect(calls.cancel).toBe(2);
+    finish();
   });
 
   it('leaves a user turn alone that no cancelled run owns', async () => {
@@ -562,6 +563,84 @@ describe('a run and the background work its turn started', () => {
     emit({ type: 'prompt.completed', agentId: 'main', promptId: 'prompt_1', reason: 'completed' });
     await sleep(5);
     expect(run.reason).toBe('end_turn');
+  });
+
+  it('settles a run from prompt.completed when the SDK prompt returns void', async () => {
+    let finishPrompt!: () => void;
+    let submittedId: string | undefined;
+    const { bridge, emit } = bridgeWith({
+      prompt: (_input: unknown, options?: { promptId?: string }) => {
+        submittedId = options?.promptId;
+        return new Promise<void>((resolve) => {
+          finishPrompt = resolve;
+        });
+      },
+    });
+    const run = observe(bridge.prompt('do it') as Promise<string>);
+    expect(typeof submittedId).toBe('string');
+    emit({ type: 'prompt.completed', agentId: 'main', promptId: submittedId, reason: 'failed' });
+    await sleep(5);
+    expect(run.error).toBeDefined();
+    expect(bridge.isBusy()).toBe(false);
+    finishPrompt();
+  });
+
+  it('ends a run whose prompt.completed arrives before the engine accepts it', async () => {
+    let finishPrompt!: () => void;
+    let submittedId: string | undefined;
+    const { bridge, emit } = bridgeWith({
+      prompt: (_input: unknown, options?: { promptId?: string }) => {
+        submittedId = options?.promptId;
+        return new Promise<void>((resolve) => {
+          finishPrompt = resolve;
+        });
+      },
+    });
+    const run = observe(bridge.prompt('do it') as Promise<string>);
+    emit({ type: 'prompt.completed', agentId: 'main', promptId: submittedId, reason: 'completed' });
+    await sleep(5);
+    expect(run.reason).toBe('end_turn');
+    expect(bridge.isBusy()).toBe(false);
+    finishPrompt();
+  });
+
+  it('settles a goal run when the failed turn pauses the goal with a stale active snapshot', async () => {
+    let enginePromptId = 'msg_engine';
+    const { bridge, emit, calls, notifications } = bridgeWith({
+      prompt: (_input: unknown, options?: { promptId?: string }) => {
+        enginePromptId = options?.promptId ?? 'msg_engine';
+        return Promise.resolve();
+      },
+    });
+    const goal = observe(bridge.prompt('ship it', undefined, { goal: true }) as Promise<string>);
+    emit(turnStarted(1, { kind: 'user' }, enginePromptId));
+    emit(turnEnded(1, 'failed'));
+    await sleep(5);
+    expect(goal.error).toBeUndefined();
+    expect(goal.reason).toBeUndefined();
+    expect(calls.paused).toBe(0);
+    emit({
+      type: 'goal.updated',
+      agentId: 'main',
+      snapshot: {
+        goalId: 'g1',
+        status: 'active',
+        objective: 'ship it',
+        turnsUsed: 1,
+        tokensUsed: 10,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      change: { kind: 'lifecycle', status: 'paused', reason: 'Paused after provider API error', actor: 'runtime' },
+    });
+    await sleep(5);
+    expect(goal.error).toBeDefined();
+    expect(bridge.isBusy()).toBe(false);
+    await bridge.flush();
+    const goalUpdate = notifications.find(
+      (notification) => (notification.update as { toolCallId?: string }).toolCallId === 'goal:g1',
+    );
+    expect(JSON.stringify(goalUpdate)).toContain('Status: paused');
   });
 
   it('stops a background task when cancel arrives after its prompt settled', async () => {
