@@ -12,6 +12,11 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+### Fixed
+
+- The goal card now includes the engine's stop reason when a stale
+  `goal.updated` snapshot is corrected from `change.status`.
+
 ## [0.44.1] - 2026-12-15
 
 ### Fixed

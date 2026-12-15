@@ -641,6 +641,7 @@ describe('a run and the background work its turn started', () => {
       (notification) => (notification.update as { toolCallId?: string }).toolCallId === 'goal:g1',
     );
     expect(JSON.stringify(goalUpdate)).toContain('Status: paused');
+    expect(JSON.stringify(goalUpdate)).toContain('Reason: Paused after provider API error');
   });
 
   it('stops a background task when cancel arrives after its prompt settled', async () => {

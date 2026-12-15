@@ -341,14 +341,6 @@ export class SessionBridge {
    * since its run was already answered. Recognized by id, it is stopped then.
    */
   private readonly cancelledPrompts = new Set<string>();
-  /** A run cancelled before the engine reported its prompt id: one, at most. */
-  private cancelledRunAwaitingId: Run | undefined;
-  /**
-   * Unowned turns that started while a cancelled run's id was still unknown.
-   * Any number of them can start in that window (an injected `_session/steering`
-   * turn, the cancelled prompt's own); the one whose id matches is the orphan.
-   */
-  private readonly unownedTurnsAwaitingId = new Set<string>();
   /** Callbacks run when the turn is cancelled, so open client requests can close. */
   private readonly cancelListeners = new Set<() => void>();
   /** Client dialogs (permission, question) that currently block a steer. */
@@ -451,24 +443,6 @@ export class SessionBridge {
         this.injectSteer(run, input, promptId);
       })();
     });
-  }
-
-  /**
-   * The engine accepted a run's prompt and named it. A run cancelled while the
-   * submission was still in flight could not record that then: do it now, and
-   * stop the orphan turn if it has already started.
-   */
-  private bindPromptId(run: Run, promptId: string): void {
-    run.promptId = promptId;
-    // A run that merely finished before its submission came back is not an
-    // orphan: its turn already ran (or is running) and belongs to nobody.
-    if (!run.settled || run.cancelled !== true) return;
-    if (this.cancelledRunAwaitingId === run) this.cancelledRunAwaitingId = undefined;
-    this.rememberCancelledPrompt(promptId);
-    const wasUnowned = this.unownedTurnsAwaitingId.delete(promptId);
-    // The id is known now, so no turn starting from here can belong to it.
-    this.unownedTurnsAwaitingId.clear();
-    if (wasUnowned) this.stopOrphanTurn();
   }
 
   /** Settle the run holding this session for a goal, if there is one. */
@@ -788,7 +762,7 @@ export class SessionBridge {
           : this.options.session.promptWithSkills(input as string | PromptPart[], [skill], { promptId });
       submission.then(
         (accepted) => {
-          if (typeof accepted?.promptId === 'string') this.bindPromptId(run, accepted.promptId);
+          if (typeof accepted?.promptId === 'string') run.promptId = accepted.promptId;
         },
         (error: unknown) => {
           this.fail(run, error);
@@ -1051,11 +1025,7 @@ export class SessionBridge {
   /** Remember a run the cancel answers without a turn, so that turn is stopped when it starts. */
   private rememberCancelled(run: Run): void {
     run.cancelled = true;
-    if (run.promptId === undefined) {
-      this.cancelledRunAwaitingId = run;
-      return;
-    }
-    this.rememberCancelledPrompt(run.promptId);
+    if (run.promptId !== undefined) this.rememberCancelledPrompt(run.promptId);
   }
 
   /**
@@ -1095,8 +1065,6 @@ export class SessionBridge {
     this.cancelUsageTimer();
     this.goalHold = undefined;
     this.cancelledPrompts.clear();
-    this.cancelledRunAwaitingId = undefined;
-    this.unownedTurnsAwaitingId.clear();
     const run = this.run;
     if (run !== undefined && !run.settled) this.settle(run, 'cancelled');
     for (const queued of this.queuedRuns.splice(0)) {
@@ -1198,27 +1166,20 @@ export class SessionBridge {
         this.cancelDeferredTimer();
         // A turn the cancel already answered (its run was cancelled before the
         // turn started) is stopped here: the engine could not stop it at the
-        // time, and it must not run as an orphan. One whose run's prompt id is
-        // not known yet is decided when the id arrives; until then it may be
-        // the cancelled prompt's turn, so it is neither adopted nor announced.
+        // time, and it must not run as an orphan. The run named its prompt when
+        // it was created, so the cancelled set identifies its turn.
         let cancelledTurn = false;
-        let pendingId = false;
         if (this.run === undefined || this.run.settled) {
           const promptId = (event as { readonly promptId?: unknown }).promptId;
           if (typeof promptId === 'string' && this.cancelledPrompts.has(promptId)) {
             this.cancelledPrompts.delete(promptId);
-            // Its id is known, so no turn starting from here can belong to it.
-            this.unownedTurnsAwaitingId.clear();
             this.stopOrphanTurn();
             cancelledTurn = true;
             this.cancelledTurnId = event.turnId;
-          } else if (typeof promptId === 'string' && this.cancelledRunAwaitingId !== undefined) {
-            this.unownedTurnsAwaitingId.add(promptId);
-            pendingId = true;
           }
         }
         this.messageId = undefined;
-        if (!cancelledTurn && !pendingId && (this.run === undefined || this.run.settled)) {
+        if (!cancelledTurn && (this.run === undefined || this.run.settled)) {
           // A turn the engine names by one of our steered prompt ids is that
           // prompt's own turn: its run takes the session, as at `turn.prompt`.
           const startedId = (event as { readonly promptId?: unknown }).promptId;
@@ -1590,10 +1551,18 @@ export class SessionBridge {
         // A lifecycle change emitted from inside another event's dispatch is
         // built from the state before its own GoalUpdate applies: the change
         // carries the intended status, the snapshot still says `active`.
-        const change = (event as { readonly change?: { readonly status?: GoalSnapshotLike['status'] } }).change;
+        const change = (event as {
+          readonly change?: { readonly status?: GoalSnapshotLike['status']; readonly reason?: string };
+        }).change;
+        const status = change?.status ?? rawSnapshot.status;
+        const terminalReason = change?.reason ?? rawSnapshot.terminalReason;
         const snapshot =
-          change?.status !== undefined && change.status !== rawSnapshot.status
-            ? { ...rawSnapshot, status: change.status }
+          status !== rawSnapshot.status || terminalReason !== rawSnapshot.terminalReason
+            ? {
+                ...rawSnapshot,
+                status,
+                ...(terminalReason === undefined ? {} : { terminalReason }),
+              }
             : rawSnapshot;
         void this.publishAirGoal(snapshot);
         // The goal is no longer working: the run that was waiting for it is
@@ -1973,9 +1942,6 @@ export class SessionBridge {
   }
 
   private fail(run: Run, error: unknown): void {
-    // The engine refused the submission: the turn the cancel is waiting to stop
-    // will never start, so stop waiting for its id.
-    if (this.cancelledRunAwaitingId === run) this.cancelledRunAwaitingId = undefined;
     if (run.settled) return;
     run.settled = true;
     this.release(run);
