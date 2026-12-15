@@ -12,6 +12,8 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.44.1] - 2026-12-15
+
 ### Fixed
 
 - A v1 prompt now carries an adapter-generated prompt id, so the engine's
