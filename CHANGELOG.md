@@ -12,6 +12,8 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.44.2] - 2026-12-15
+
 ### Fixed
 
 - The goal card now includes the engine's stop reason when a stale
