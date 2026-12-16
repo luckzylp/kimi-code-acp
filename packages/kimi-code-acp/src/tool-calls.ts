@@ -49,6 +49,12 @@ const TERMINAL_FLUSH_MS = 50;
 const LIVE_OUTPUT_MAX_CHARS = 50_000;
 const LIVE_OUTPUT_FLUSH_MS = 250;
 const LIVE_OUTPUT_TRUNCATED_MARKER = '[…truncated]\n';
+/**
+ * How much of a background task's log is read back per poll and kept to
+ * detect overlap with what was already emitted. The engine exposes only a
+ * tail, not an offset, so the window bounds each read of a large log.
+ */
+export const TASK_OUTPUT_WINDOW_CHARS = 262_144;
 
 export function acpToolCallId(turnId: number, toolCallId: string): string {
   return `${turnId}:${toolCallId}`;
@@ -258,6 +264,10 @@ interface TrackedCall {
   liveNextOffset: number;
   liveUnsent: boolean;
   liveTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Output bytes already emitted for this call, from `tool.updated` or a task log. */
+  outputBytes: number;
+  /** The last {@link TASK_OUTPUT_WINDOW_CHARS} characters already emitted for this call. */
+  outputTail: string;
   exitCode: number | undefined;
   signal: string | undefined;
   /**
@@ -363,6 +373,8 @@ export class ToolCalls {
       liveNextOffset: 0,
       liveUnsent: false,
       liveTimer: undefined,
+      outputBytes: 0,
+      outputTail: '',
       exitCode: undefined,
       signal: undefined,
       taskId: undefined,
@@ -424,15 +436,14 @@ export class ToolCalls {
     }
     if (typeof event.fields['signal'] === 'string') call.signal = event.fields['signal'];
 
-    if (event.output !== undefined && call.terminalId !== undefined && event.output.text.length > 0) {
-      call.terminalBuffer += event.output.text;
-      if (call.terminalBuffer.length >= TERMINAL_FLUSH_CHARS) {
-        this.flushTerminal(call);
-      } else {
-        call.terminalTimer ??= this.armTerminalFlush(call);
-      }
-    } else if (event.output !== undefined && call.terminalId === undefined) {
-      this.appendLiveOutput(call, event.output);
+    if (event.output !== undefined && event.output.text.length > 0) {
+      call.outputBytes = Math.max(
+        call.outputBytes,
+        event.output.offset + Buffer.byteLength(event.output.text),
+      );
+      if (call.terminalId !== undefined) this.appendTerminal(call, event.output.text);
+      else this.appendLiveOutput(call, event.output);
+      this.appendOutputTail(call, event.output.text);
     }
 
     this.emit({
@@ -490,6 +501,29 @@ export class ToolCalls {
     if (call.taskId !== undefined) this.byTask.delete(call.taskId);
     call.taskId = taskId;
     this.byTask.set(taskId, call);
+  }
+
+  /**
+   * Stream a detached task's log tail into its card.
+   *
+   * Since 2.10.1 a background command writes to its task log file rather than
+   * through the parent's pipe, and `tool.updated` output stops when the
+   * foreground call detaches. The caller reads a bounded tail of the log; only
+   * the characters past what the card already holds are emitted, so polling
+   * cannot repeat output. When the log outgrows the window the overlap with
+   * the previous tail finds the new suffix.
+   */
+  streamTaskOutput(taskId: string, snapshot: string): void {
+    const call = this.byTask.get(taskId);
+    if (call === undefined || call.finished) return;
+    if (snapshot.length === 0) return;
+    const overlap = suffixPrefixOverlap(call.outputTail, snapshot);
+    const text = snapshot.slice(overlap);
+    if (text.length === 0) return;
+    if (call.terminalId !== undefined) this.appendTerminal(call, text);
+    else this.appendLiveOutput(call, { offset: call.outputBytes, text });
+    call.outputBytes += Buffer.byteLength(text);
+    this.appendOutputTail(call, text);
   }
 
   /**
@@ -627,6 +661,23 @@ export class ToolCalls {
     return timer;
   }
 
+  private appendTerminal(call: TrackedCall, text: string): void {
+    call.terminalBuffer += text;
+    if (call.terminalBuffer.length >= TERMINAL_FLUSH_CHARS) {
+      this.flushTerminal(call);
+    } else {
+      call.terminalTimer ??= this.armTerminalFlush(call);
+    }
+  }
+
+  private appendOutputTail(call: TrackedCall, text: string): void {
+    const combined = call.outputTail + text;
+    call.outputTail =
+      combined.length > TASK_OUTPUT_WINDOW_CHARS
+        ? combined.slice(-TASK_OUTPUT_WINDOW_CHARS)
+        : combined;
+  }
+
   private flushTerminal(call: TrackedCall): void {
     if (call.terminalTimer !== undefined) {
       clearTimeout(call.terminalTimer);
@@ -713,6 +764,27 @@ function parseArgs(text: string): unknown {
   } catch {
     return text;
   }
+}
+
+/** The longest suffix of `previous` that is a prefix of `next` (KMP). */
+function suffixPrefixOverlap(previous: string, next: string): number {
+  const limit = Math.min(previous.length, next.length);
+  if (limit === 0) return 0;
+  const pattern = next.slice(0, limit);
+  const table = new Array<number>(pattern.length).fill(0);
+  for (let index = 1; index < pattern.length; index += 1) {
+    let matched = table[index - 1]!;
+    while (matched > 0 && pattern[index] !== pattern[matched]) matched = table[matched - 1]!;
+    if (pattern[index] === pattern[matched]) matched += 1;
+    table[index] = matched;
+  }
+  let matched = 0;
+  for (let index = 0; index < previous.length; index += 1) {
+    while (matched > 0 && previous[index] !== pattern[matched]) matched = table[matched - 1]!;
+    if (previous[index] === pattern[matched]) matched += 1;
+    if (matched === pattern.length && index < previous.length - 1) matched = table[matched - 1]!;
+  }
+  return matched;
 }
 
 function commandOf(display: ToolInputDisplay | undefined, args: unknown): string | undefined {

@@ -16,7 +16,9 @@ export function writeFakeHome({ baseUrl = 'http://127.0.0.1:1/v1', apiKey = 'tes
       'protocol = "openai"',
       `baseUrl = "${baseUrl}"`,
       `apiKey = "${apiKey}"`,
-      'maxContextSize = 8192',
+      // 2.10.1's system prompt is already over 8k tokens; a tiny window would
+      // auto-compact before the first turn of every test.
+      'maxContextSize = 262144',
       'capabilities = ["image_in"]',
       '',
     ].join('\n'),

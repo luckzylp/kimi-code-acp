@@ -1,10 +1,10 @@
 # ACP protocol coverage
 
 Audit of the adapter against the ACP schemas shipped with
-`@agentclientprotocol/sdk@2.13.2` (v1 uses its `unstable` surface,
-`schema/v1/schema.unstable.json` — schema v1.36.1; v2 uses
-`experimental/v2/unstable`, the `v2.0.0-beta.5` draft of the same release), as of
-`@moonshot-ai/kimi-code-acp@0.42.0` on `@moonshot-ai/kimi-code@2.10.0`.
+`@agentclientprotocol/sdk@2.15.0` (v1 uses its `unstable` surface,
+`schema/v1/schema.unstable.json` — schema v1.38.0; v2 uses
+`experimental/v2/unstable`, the `v2.0.0-beta.7` draft of the same release), as of
+`@moonshot-ai/kimi-code-acp@0.45.0` on `@moonshot-ai/kimi-code@2.10.1`.
 
 Legend: **implemented** — advertised and handled; **not used** — the client
 capability exists, but this agent intentionally does not use it; **not
@@ -70,10 +70,10 @@ opens the v1 or the v2 app. v2 requests delegate to the same session machinery;
 | `nes/*`, `document/*` | not advertised / ignored | editor features a chat agent does not use |
 | updates | translated | message chunks (each message primed by its whole-entity update first), `tool_call_update`, `terminal_update`, `terminal_output_chunk`, `plan_update`, commands (v2 `type: "command"` entries), config/info/usage passthrough, `state_update` from the run model; unknown kinds dropped |
 
-### v2 draft surface (2.13)
+### v2 draft surface (2.15)
 
 The v2 app is the `experimental/v2/unstable` API of
-`@agentclientprotocol/sdk@2.13.2` (the v2.0.0-beta.5 draft). The 1.3.0-era alias
+`@agentclientprotocol/sdk@2.15.0` (the v2.0.0-beta.7 draft). The 1.3.0-era alias
 and its pre-beta shapes are gone. What that means:
 
 - `session/prompt` is an acceptance receipt with a `messageId`; turn completion
@@ -104,17 +104,17 @@ in v2.
 | `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | not used | command execution belongs to the engine; the client gets a display terminal through `_meta` (`terminal_info`, `terminal_output` or `terminal_output_delta`, `terminal_exit`) |
 | `mcp/message` | implemented | ACP-transport MCP servers (`type: "acp"`) send request-scoped messages through `McpOverAcpCaller`; server-initiated notifications reach the request's bridge. Client-declared stdio/HTTP servers run directly as session-local engine servers |
 
-**Client-declared MCP servers and the frozen tool baseline (2.9.0).** The engine
-snapshots the loop's tool list when a session starts and keeps it fixed for the
-prompt-cache prefix, so a server attached to a live session sits outside it: it
-connects, `/mcp` lists it, and the model is told about its tools in a reminder,
-but they are top-level tools only for a model that declares
-`dynamically_loaded_tools` (it then loads them with `select_tools`). Before
-2.9.0 an unpersisted `addSessionMcpServer` leaked into sibling sessions of the
-same directory, which is why this adapter seeded a throwaway session; that leak
-is gone, and the public SDK exposes no way to pass `mcpServers` at session
-creation (the `klient` layer the official server uses does). stdio servers are
-declared with `environment_id: "local"`, which 2.9.0 requires.
+**Client-declared MCP servers.** The adapter attaches them with
+`addMcpServer(..., { persist: false })` before the session is registered, so
+the server is connected and `/mcp` lists it from the start. Since 2.10.1 the
+engine applies runtime MCP server changes to active sessions and announces the
+changed tool list without `/reload` or `/new`, so the tools are available to
+the model on the first turn (the earlier frozen tool baseline no longer keeps a
+late server out). An unpersisted server belongs to that session only; before
+2.9.0 it leaked into sibling sessions of the same directory. The public SDK
+exposes no way to pass `mcpServers` at session creation (the `klient` layer the
+official server uses does). stdio servers are declared with
+`environment_id: "local"`.
 
 ## Session updates
 
@@ -124,7 +124,7 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 | `agent_message_chunk` | implemented | coalesced (32 chars / 100 ms), one `messageId` per message; system notices for compaction and engine errors |
 | `agent_thought_chunk` | implemented | same coalescing |
 | `tool_call` | implemented | title, kind, status, `rawInput`, diff content, readable-file locations, `_meta.terminal_info` |
-| `tool_call_update` | implemented | streamed arguments, status, result preview, `rawOutput`, `_meta.terminal_output` / `terminal_exit`. A command detached into a background task keeps its card `in_progress` — and its terminal open — past the turn that started it; `background.task.terminated` closes it with the task's exit code. A card with **no** terminal streams what its tool prints while it runs — the latest 50,000 characters, prefixed `[…truncated]` once output was cut, at most one update per 250 ms per call — instead of showing output only when the tool ends |
+| `tool_call_update` | implemented | streamed arguments, status, result preview, `rawOutput`, `_meta.terminal_output` / `terminal_exit`. A command detached into a background task keeps its card `in_progress` — and its terminal open — past the turn that started it; its task log is polled into the terminal while it runs, read once more before `background.task.terminated` closes it with the task's exit code. A card with **no** terminal streams what its tool prints while it runs — the latest 50,000 characters, prefixed `[…truncated]` once output was cut, at most one update per 250 ms per call — instead of showing output only when the tool ends |
 | `plan` | implemented | from the engine's `TodoList` display; an emptied list clears it, and an `in_progress` item is closed when the session goes idle; replayed from history |
 | `available_commands_update` | implemented | only commands with no native ACP surface: goal, swarm, tower, compact, status, usage, title, undo, tasks, mcp, init, plus session skills — a skill is advertised as `$name` (Codex's spelling) so the menu tells it apart from the product's own `/commands`. A prompt may invoke it as `$name args` or `/$name args`; a bare `/name` still activates a skill of that name, so prompts written before the `$` form keep working. `/model`, `/effort`, `/plugins`, `/permission`, `/logout`, `/help`, `/plan`, `/yolo`, `/auto` and plugin commands are removed entirely — model/effort and modes live in the config pickers and `session/set_mode`, logout is the ACP `logout` request, help is the client's own; `/add-dir` stays callable but hidden |
 | `current_mode_update` | implemented | `session/set_mode` and the engine's own status changes (see `session/set_mode`); a mode the client already shows is not repeated |
@@ -225,7 +225,7 @@ declared with `environment_id: "local"`, which 2.9.0 requires.
 
 ## Error mapping
 
-v1 handlers throw the 2.13.2 SDK's `RequestError`; the pinned v2 app only knows
+v1 handlers throw the 2.15.0 SDK's `RequestError`; the pinned v2 app only knows
 its own class, so the v2 boundary rebuilds the JSON-RPC error from
 `{code, message, data}`. Without that, a failing v2 request (logout,
 providers) surfaced as `-32603 Internal error`.
@@ -241,4 +241,3 @@ is `-32602`, not `-32603`.
 - A real Zed session (sign-in, tool cards, terminal shadow, goal card) — needs
   a desktop session; every path above is covered by the fake-provider
   end-to-end suite and unit tests instead.
-- Client-supplied MCP servers, for the reason in the client-method table.

@@ -577,7 +577,8 @@ export async function newSession(state: AgentState, params: NewSessionRequest): 
       ? {}
       : { additionalDirs: params.additionalDirectories }),
   });
-  // Before the first turn: the session freezes its tool baseline at start.
+  // Connect the client's servers before the first turn so their tools are
+  // available to the model from the start.
   await attachClientMcpServers(session, params.mcpServers ?? []);
   const entry = await registerSession(state, session);
   // Snapshot the switch now: the fallback must be shown at the first prompt,
@@ -666,12 +667,10 @@ function nameValueRecord(value: unknown): Record<string, string> | undefined {
  * unpersisted `addSessionMcpServer` into sibling sessions of the same directory,
  * which is exactly the throwaway-session seeding this used to do.
  *
- * Attaching here still leaves the server outside the tool baseline the engine
- * freezes when the session starts (it can only be seeded at creation, and the
- * public SDK passes no `mcpServers`), so its tools are announced in a reminder
- * and loaded with `select_tools` by a model that supports dynamic tools; see
- * docs/protocol-coverage.md. Attaching before the first turn is still the right
- * moment: the server is connected and listed by `/mcp` from the start.
+ * Since 2.10.1 the engine applies a runtime MCP server to the active session
+ * and announces the changed tool list itself, so attaching before the first
+ * turn makes the server's tools available from the start (and `/mcp` lists it
+ * connected).
  *
  * A server that fails to start does not fail the session — the model simply
  * does not see its tools.

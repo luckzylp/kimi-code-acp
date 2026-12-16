@@ -203,6 +203,33 @@ describe('detached background tasks', () => {
     expect(emitted).toHaveLength(before);
   });
 
+  it('streams a detached task log past the output the card already holds', () => {
+    const { calls, emitted } = harness();
+    startBash(calls);
+    calls.updated({
+      turnId: 1,
+      toolCallId: 'call_bash',
+      taskId: 'task_1',
+      detached: true,
+      status: 'aborted',
+      fields: {},
+      output: { offset: 0, text: 'first\n' },
+    } as never);
+    calls.result({ turnId: 1, toolCallId: 'call_bash', output: 'Moved to the background.' } as never);
+    calls.streamTaskOutput('task_1', 'first\nsecond\n');
+    calls.streamTaskOutput('task_1', 'first\nsecond\n');
+    calls.finishTask('task_1', { status: 'completed', exitCode: 0 });
+    const output = emitted
+      .map((entry) => entry.update)
+      .map(
+        (update) =>
+          ((update._meta as Record<string, unknown> | undefined)?.['terminal_output'] as { data?: string } | undefined)
+            ?.data ?? '',
+      )
+      .join('');
+    expect(output).toBe('first\nsecond\n');
+  });
+
   it('ignores a late update after the card is finished', () => {
     const { calls, emitted } = harness();
     startBash(calls);

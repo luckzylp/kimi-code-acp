@@ -997,7 +997,7 @@ test('session/set_model switches the model like set_config_option', async () => 
         const baseUrl = /baseUrl = "([^"]+)"/.exec(readFileSync(configPath, 'utf8'))?.[1];
         appendFileSync(
           configPath,
-          `\n[models.other]\nname = "other-model"\nprotocol = "openai"\nbaseUrl = "${baseUrl}"\napiKey = "test-token"\nmaxContextSize = 8192\n`,
+          `\n[models.other]\nname = "other-model"\nprotocol = "openai"\nbaseUrl = "${baseUrl}"\napiKey = "test-token"\nmaxContextSize = 262144\n`,
         );
       },
     },
@@ -1092,12 +1092,10 @@ test('a declared MCP server reaches the model', async () => {
         .filter((update) => update.sessionUpdate === 'tool_call_update')
         .map((update) => JSON.stringify(update.content ?? ''))
         .join('\\n');
-      // 2.9.0 freezes the loop tool baseline at session start: a server attached
-      // to a live session is connected and announced, and only a model with
-      // `dynamically_loaded_tools` can load its tools (the fake model is not).
-      // The turn still answers, and the refused call names the tool.
-      if (!output.includes('mcp__echo__echo')) {
-        throw new Error(`the refused MCP call was not reported: ${output.slice(-300)}`);
+      // 2.10.1 applies a runtime MCP server to the active session, so the
+      // scripted tool call reaches the server and carries its result.
+      if (!output.includes('mcp-suite')) {
+        throw new Error(`the MCP call did not return its result: ${output.slice(-300)}`);
       }
     },
   );
@@ -1140,10 +1138,9 @@ test('a client-declared stdio MCP server reaches the model (v2)', async () => {
         .filter((update) => update.sessionUpdate === 'tool_call_update')
         .map((update) => JSON.stringify(update.content ?? ''))
         .join('\n');
-      // Same frozen-baseline rule as v1: the server is declared and connected,
-      // and the scripted direct call is refused by name.
-      if (!output.includes('mcp__echo__echo')) {
-        throw new Error(`the refused MCP call was not reported: ${output.slice(-300)}`);
+      // Same runtime-server behavior as v1: the scripted call returns its result.
+      if (!output.includes('v2-suite')) {
+        throw new Error(`the v2 MCP call did not return its result: ${output.slice(-300)}`);
       }
     },
   );
@@ -1217,9 +1214,9 @@ test('an ACP-transport MCP server reaches the model (v2)', async () => {
         'v2 ACP MCP idle state',
         120_000,
       );
-      // The tunnel initializes and lists tools through `mcp/message`; the
-      // scripted direct call is refused by name for the frozen-baseline reason.
-      for (const expected of ['initialize', 'notifications/initialized', 'tools/list']) {
+      // The tunnel initializes, lists tools, and calls the scripted tool
+      // through `mcp/message`.
+      for (const expected of ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']) {
         if (!methods.includes(expected)) {
           throw new Error(`missing ACP MCP method: ${expected}; saw ${methods.join(',')}`);
         }
@@ -1228,8 +1225,8 @@ test('an ACP-transport MCP server reaches the model (v2)', async () => {
         .filter((update) => update.sessionUpdate === 'tool_call_update')
         .map((update) => JSON.stringify(update.content ?? ''))
         .join('\n');
-      if (!output.includes('mcp__acp-echo__echo')) {
-        throw new Error(`the refused ACP MCP call was not reported: ${output.slice(-300)}`);
+      if (!output.includes('acp-suite')) {
+        throw new Error(`the ACP MCP call did not return its result: ${output.slice(-300)}`);
       }
     },
   );
@@ -2807,7 +2804,7 @@ test('a custom API key from the environment reaches the provider', async () => {
       KIMI_MODEL_API_KEY: 'sk-custom-key',
       KIMI_MODEL_BASE_URL: provider.baseUrl,
       KIMI_MODEL_PROVIDER_TYPE: 'openai',
-      KIMI_MODEL_MAX_CONTEXT_SIZE: '8192',
+      KIMI_MODEL_MAX_CONTEXT_SIZE: '262144',
     },
   });
   try {
@@ -3219,7 +3216,7 @@ test('KIMI_ACP_TITLE_MODEL titles with the dedicated model', async () => {
               '[models.titler]',
               'provider = "titler"',
               'model = "cheap-model"',
-              'maxContextSize = 8192',
+              'maxContextSize = 262144',
               '',
             ].join('\n'),
             'utf8',

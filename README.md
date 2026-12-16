@@ -446,12 +446,9 @@ verified end to end.** Present today:
 - client capability negotiation (`terminal_output`, `terminal_output_delta`,
   `elicitation.form`, `fs.*`), read once at `initialize`
 
-**Client-supplied MCP servers** are accepted and connected, but 2.9.0 freezes
-the loop's tool list when a session starts, so a server declared on a live
-session is announced in a reminder rather than added as a top-level tool; a
-model with `dynamically_loaded_tools` loads it with `select_tools`, others can
-only reach it by starting a session that has it from the beginning (which the
-public SDK does not allow us to seed). See
+**Client-supplied MCP servers** are accepted, connected, and applied to the
+active session (engine 2.10.1), so a declared server's tools are available to
+the model on the first turn and `/mcp` lists the server as connected. See
 [`docs/protocol-coverage.md`](docs/protocol-coverage.md).
 
 ## Prerequisites
@@ -522,10 +519,10 @@ binary with the blob injected, zipped with its digest under
 `build/native/artifacts/`.
 
 Both protocol versions sit behind that one command on the same
-`@agentclientprotocol/sdk@2.13.2`: v1 uses the **unstable** entry — a superset of
+`@agentclientprotocol/sdk@2.15.0`: v1 uses the **unstable** entry — a superset of
 stable that carries prompt suggestions, providers and session fork — and v2
 uses `experimental/v2/unstable`, the draft surface of the same release. The
-2.13 router negotiates both versions on one connection, and a repeated
+2.15 router negotiates both versions on one connection, and a repeated
 `initialize` may move the connection to the other version until another request
 has been sent.
 

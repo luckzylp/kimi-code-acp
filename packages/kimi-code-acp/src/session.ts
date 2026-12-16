@@ -57,7 +57,7 @@ import {
   sessionRewound,
   type CursorEntity,
 } from './rewind';
-import { acpToolCallId, ToolCalls } from './tool-calls';
+import { acpToolCallId, TASK_OUTPUT_WINDOW_CHARS, ToolCalls } from './tool-calls';
 import { answerForTurnEnd, type TurnAnswer, type TurnEndError } from './turn-end';
 import { planIdleStatus, planPromptEnd, planTurnEnd, turnOwnsRun } from './turn-ledger';
 
@@ -139,6 +139,9 @@ const TASK_NOTICE_GRACE_MS = 30_000;
  * prompt at the next boundary, so this only covers the scheduling gap.
  */
 const RUN_TURN_GRACE_MS = 5_000;
+
+/** How often a running background task's log is polled into its terminal card. */
+const TASK_OUTPUT_POLL_MS = 250;
 
 /** The `session.meta.updated` patch fields that tell a real title from a placeholder. */
 interface TitlePatch {
@@ -305,6 +308,14 @@ export class SessionBridge {
   private lastPlan: TodoLike[] | undefined;
   /** Main-agent processes/subagents still running: cancel/close can stop them. */
   private readonly backgroundTasks = new Set<string>();
+  /** Output polling timers for running background tasks, by task id. */
+  private readonly taskOutputTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * The engine's last cancel request. A prompt sent right after a cancel must
+   * wait for it: the engine's cancel is an RPC, and a prompt submitted before
+   * it lands can be cancelled with the old work.
+   */
+  private cancelInFlight: Promise<void> | undefined;
   /** Child agents currently running; their work keeps the v1 run open. */
   private readonly activeSubagents = new Set<string>();
   /** Child agents with a live turn (swarm members may not emit subagent.*). */
@@ -456,9 +467,38 @@ export class SessionBridge {
   /** A cancelled run's turn started after all: stop it, unless a live run owns the session. */
   private stopOrphanTurn(): void {
     if (this.run !== undefined && !this.run.settled) return;
-    void this.options.session.cancel().catch((error: unknown) => {
+    this.requestEngineCancel();
+  }
+
+  /**
+   * Ask the engine to cancel and stop the session's background tasks,
+   * serializing with a previous cancel still in flight. A prompt submitted
+   * right after a cancel waits for the engine to finish stopping the old work:
+   * submitting it earlier can make the engine run it as an empty turn ahead of
+   * the killed task's notification.
+   */
+  private requestEngineCancel(): void {
+    this.trackCancel([
+      this.cancelEngine(),
+      ...[...this.backgroundTasks].map((taskId) => this.stopTask(taskId)),
+    ]);
+  }
+
+  private cancelEngine(): Promise<void> {
+    return this.options.session.cancel().catch((error: unknown) => {
       log.warn('acp: cancel failed', { sessionId: this.sessionId, error: describe(error) });
     });
+  }
+
+  private trackCancel(works: readonly Promise<void>[]): void {
+    const previous = this.cancelInFlight;
+    const request = (previous ?? Promise.resolve()).then(async () => {
+      await Promise.all(works);
+    });
+    const tracked = request.finally(() => {
+      if (this.cancelInFlight === tracked) this.cancelInFlight = undefined;
+    });
+    this.cancelInFlight = tracked;
   }
 
   /** Whether a steered prompt is still waiting for its turn. */
@@ -756,18 +796,29 @@ export class SessionBridge {
         ...(options.onFirstTurnText === undefined ? {} : { onFirstTurnText: options.onFirstTurnText }),
       };
       this.run = run;
-      const submission =
-        skill === undefined
-          ? this.options.session.prompt(input as string | PromptPart[], { promptId })
-          : this.options.session.promptWithSkills(input as string | PromptPart[], [skill], { promptId });
-      submission.then(
-        (accepted) => {
-          if (typeof accepted?.promptId === 'string') run.promptId = accepted.promptId;
-        },
-        (error: unknown) => {
-          this.fail(run, error);
-        },
-      );
+      const submit = (): void => {
+        const submission =
+          skill === undefined
+            ? this.options.session.prompt(input as string | PromptPart[], { promptId })
+            : this.options.session.promptWithSkills(input as string | PromptPart[], [skill], { promptId });
+        submission.then(
+          (accepted) => {
+            if (typeof accepted?.promptId === 'string') run.promptId = accepted.promptId;
+          },
+          (error: unknown) => {
+            this.fail(run, error);
+          },
+        );
+      };
+      if (this.cancelInFlight === undefined) submit();
+      else {
+        void (async () => {
+          while (this.cancelInFlight !== undefined && !run.settled && !this.disposed) {
+            await this.cancelInFlight;
+          }
+          if (!run.settled && !this.disposed) submit();
+        })();
+      }
     });
   }
 
@@ -980,18 +1031,12 @@ export class SessionBridge {
         log.warn('acp: failed to pause the goal', { sessionId: this.sessionId, error: describe(error) });
       });
     }
-    void this.options.session.cancel().catch((error: unknown) => {
-      log.warn('acp: cancel failed', { sessionId: this.sessionId, error: describe(error) });
-    });
+    this.requestEngineCancel();
     if (compactionWaiting) {
       void this.options.session.cancelCompaction().catch((error: unknown) => {
         log.warn('acp: compaction cancel failed', { sessionId: this.sessionId, error: describe(error) });
       });
     }
-    // Session-level, because a prompt settles at its turn end while the
-    // command it backgrounded keeps running. Cancel must still stop it; the
-    // run-level set covers a v1 hold that still owns the prompt.
-    for (const taskId of this.backgroundTasks) this.stopTask(taskId);
     this.pendingTaskNotices.clear();
     this.taskEndedSinceTurn = false;
     this.activeSubagents.clear();
@@ -1053,6 +1098,7 @@ export class SessionBridge {
     this.thought.flushNow();
     await this.outbox.drain();
     for (const taskId of this.backgroundTasks) this.stopTask(taskId);
+    for (const taskId of [...this.taskOutputTimers.keys()]) this.stopTaskOutputPolling(taskId);
     this.backgroundTasks.clear();
     this.pendingTaskNotices.clear();
     this.taskEndedSinceTurn = false;
@@ -1258,6 +1304,7 @@ export class SessionBridge {
         if ((event as { readonly detached?: unknown }).detached === true && typeof detachedTask === 'string') {
           this.backgroundTasks.add(detachedTask);
           this.cancelDeferredTimer();
+          this.startTaskOutputPolling(detachedTask);
         }
         this.toolCalls.updated(event);
         return;
@@ -1788,15 +1835,40 @@ export class SessionBridge {
       if (typeof info.parentToolCallId === 'string') {
         this.toolCalls.bindTask(info.parentToolCallId, taskId);
       }
+      if (info.kind === 'process') this.startTaskOutputPolling(taskId);
       return;
     }
-    // The task's real outcome is the detached card's outcome: a terminal the
-    // tool's detach acknowledgment left open closes here, with the exit code
-    // the command actually returned.
-    this.toolCalls.finishTask(taskId, {
-      ...(typeof info.status === 'string' ? { status: info.status } : {}),
-      ...(typeof info.exitCode === 'number' ? { exitCode: info.exitCode } : {}),
-    });
+    this.stopTaskOutputPolling(taskId);
+    const finishCard = (output?: string): void => {
+      if (output !== undefined) this.toolCalls.streamTaskOutput(taskId, output);
+      // The task's real outcome is the detached card's outcome: a terminal the
+      // tool's detach acknowledgment left open closes here, with the exit code
+      // the command actually returned.
+      this.toolCalls.finishTask(taskId, {
+        ...(typeof info.status === 'string' ? { status: info.status } : {}),
+        ...(typeof info.exitCode === 'number' ? { exitCode: info.exitCode } : {}),
+      });
+    };
+    if (info.kind === 'process' && typeof this.options.session.getBackgroundTaskOutput === 'function') {
+      // Read the task log once more before the terminal closes, so output
+      // written after the last poll is not lost.
+      void Promise.resolve(
+        this.options.session.getBackgroundTaskOutput(taskId, { tail: TASK_OUTPUT_WINDOW_CHARS }),
+      )
+        .then((output) => {
+          if (!this.disposed) finishCard(output);
+        })
+        .catch((error: unknown) => {
+          log.warn('acp: failed to read background task output', {
+            sessionId: this.sessionId,
+            taskId,
+            error: describe(error),
+          });
+          if (!this.disposed) finishCard();
+        });
+    } else {
+      finishCard();
+    }
     // Only a process or an agent task owes the session a result turn; a
     // question is answered inside the turn that asked it. Filtering here (and
     // not only at start) keeps a bookkeeping task from holding a v1 run open.
@@ -1806,6 +1878,48 @@ export class SessionBridge {
     // as the turn end; remember it even if the notice arrives after.
     this.taskEndedSinceTurn = true;
     this.settleWhenTasksDone();
+  }
+
+  /** Start polling a running task's log into its terminal card. */
+  private startTaskOutputPolling(taskId: string): void {
+    if (
+      this.disposed ||
+      this.taskOutputTimers.has(taskId) ||
+      typeof this.options.session.getBackgroundTaskOutput !== 'function'
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void this.pollTaskOutput(taskId);
+    }, TASK_OUTPUT_POLL_MS);
+    timer.unref?.();
+    this.taskOutputTimers.set(taskId, timer);
+  }
+
+  private async pollTaskOutput(taskId: string): Promise<void> {
+    this.taskOutputTimers.delete(taskId);
+    if (this.disposed || !this.backgroundTasks.has(taskId)) return;
+    try {
+      const output = await this.options.session.getBackgroundTaskOutput(taskId, {
+        tail: TASK_OUTPUT_WINDOW_CHARS,
+      });
+      if (!this.disposed) this.toolCalls.streamTaskOutput(taskId, output);
+    } catch (error) {
+      log.warn('acp: failed to poll background task output', {
+        sessionId: this.sessionId,
+        taskId,
+        error: describe(error),
+      });
+    }
+    if (!this.disposed && this.backgroundTasks.has(taskId)) this.startTaskOutputPolling(taskId);
+  }
+
+  /** Stop polling one task's log. */
+  private stopTaskOutputPolling(taskId: string): void {
+    const timer = this.taskOutputTimers.get(taskId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.taskOutputTimers.delete(taskId);
   }
 
   /** Publish a todo list as the session plan; an empty list clears it. */
@@ -1901,8 +2015,8 @@ export class SessionBridge {
   }
 
   /** Stop one task the session started. Detached work has no turn to cancel. */
-  private stopTask(taskId: string): void {
-    void this.options.session.stopBackgroundTask(taskId).catch((error: unknown) => {
+  private stopTask(taskId: string): Promise<void> {
+    return this.options.session.stopBackgroundTask(taskId).catch((error: unknown) => {
       log.warn('acp: failed to stop a background task', {
         sessionId: this.sessionId,
         taskId,

@@ -12,6 +12,37 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-16
+
+### Changed
+
+- Pinned `@moonshot-ai/kimi-code@2.10.1` (`@moonshot-ai/kimi-code-sdk` 0.26.1,
+  `@moonshot-ai/agent-core-v2` 0.9.0, `@moonshot-ai/acp-server` 0.0.7); the ACP
+  SDK remains at 2.15.0, with `session/rewind` (v1 and v2) still covered by the
+  protocol suite and the v1/v2 contract tests.
+- Client-declared MCP servers are applied to the active session on 2.10.1, so
+  their tools are available on the first turn and `/mcp` lists them connected;
+  the frozen-tool-baseline limitation is gone.
+- A background command's output reaches its terminal card from the task log:
+  while the task runs the adapter polls `getBackgroundTaskOutput`, and reads
+  the log once more before `background.task.terminated` closes the card. The
+  engine's 2.10.1 direct-file output stops streaming `tool.updated` when a
+  command detaches.
+- The test home's model context window is raised to 262,144 tokens; 2.10.1's
+  longer system prompt exceeds the old 8,192-token window, so every first turn
+  auto-compacted before answering. MCP and background-output script assertions
+  now check the 2.10.1 behavior (hot-applied MCP tools and task-log output).
+
+### Fixed
+
+- A prompt sent right after `session/cancel` waits for the engine cancel and
+  the session's background-task stops before it is submitted. On 2.10.1 the
+  engine could otherwise run it as an empty turn ahead of the killed task's
+  notification.
+- The single-file bundle aliases `jsonc-parser` to its ESM entry: engine
+  2.10.1's new MCP JSON editor depends on the CommonJS UMD package, whose
+  sibling `require()` calls were left unresolved at runtime.
+
 ## [0.44.2] - 2026-12-15
 
 ### Fixed

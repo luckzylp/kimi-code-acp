@@ -544,12 +544,8 @@ async function mcpScenario() {
     }
     ok('/mcp lists the client-declared server as connected');
 
-    // 2.9.0 freezes the loop's tool baseline at session start, and a server
-    // attached to a live session sits outside it: its tools are announced in a
-    // reminder and loadable through `select_tools` on models that declare
-    // that capability, never top-level for the others (the fake model is one of
-    // those — see docs/protocol-coverage.md). A server added before the first
-    // turn is still the right order: it is connected, listed, and announced.
+    // 2.10.1 applies a runtime MCP server to the active session, so the
+    // scripted call reaches the server and the model sees its result.
     await agent.request(
       'session/prompt',
       { sessionId: created.sessionId, prompt: [{ type: 'text', text: 'use the echo tool' }] },
@@ -564,10 +560,10 @@ async function mcpScenario() {
       .filter((update) => update.sessionUpdate === 'tool_call_update')
       .map((update) => JSON.stringify(update.content ?? ''))
       .join('\n');
-    if (!resultText.includes('mcp__echo__echo')) {
-      throw new Error(`the refused MCP tool call was not reported: ${resultText.slice(-800)}`);
+    if (!resultText.includes('mcp-hello')) {
+      throw new Error(`the MCP tool call did not return its result: ${resultText.slice(-800)}`);
     }
-    ok('the frozen tool baseline refuses a late server\'s tool by name');
+    ok('the client MCP server tool ran and returned its result');
   });
 }
 
@@ -659,10 +655,9 @@ async function mcpV2Scenario() {
       'v2 ACP MCP turn idle state',
     );
     // The tunnel is exercised end to end: the engine's MCP client initializes
-    // through `mcp/message` and lists the server's tools. As in v1, 2.9.0 keeps
-    // a late server's tools out of the frozen baseline, so the scripted direct
-    // call is refused by name rather than reaching `tools/call`.
-    for (const expected of ['initialize', 'notifications/initialized', 'tools/list']) {
+    // through `mcp/message`, lists the server's tools, and calls the
+    // scripted tool because 2.10.1 applies the server to the active session.
+    for (const expected of ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']) {
       if (!calls.includes(expected)) {
         throw new Error(`missing ACP MCP method: ${expected}; saw ${calls.join(',')}`);
       }
@@ -671,8 +666,8 @@ async function mcpV2Scenario() {
       .filter((update) => update.sessionUpdate === 'tool_call_update')
       .map((update) => JSON.stringify(update.content ?? ''))
       .join('\n');
-    if (!resultText.includes('mcp__acp-echo__echo')) {
-      throw new Error(`the refused ACP-transport tool call was not reported: ${resultText.slice(-800)}`);
+    if (!resultText.includes('acp-mcp-hello')) {
+      throw new Error(`the ACP-transport tool call did not return its result: ${resultText.slice(-800)}`);
     }
     ok('v2 reached the ACP-transport MCP server through mcp/message');
   });

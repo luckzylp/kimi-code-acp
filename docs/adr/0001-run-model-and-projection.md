@@ -84,12 +84,12 @@ package; a build therefore refreshes it instead of linking it.
 ### Two SDK surfaces
 
 The adapter uses both surfaces of one SDK release,
-`@agentclientprotocol/sdk@2.13.2`. v1 uses its `unstable` entry, a superset of
+`@agentclientprotocol/sdk@2.15.0`. v1 uses its `unstable` entry, a superset of
 stable that carries prompt suggestions, `providers/list`, session fork and the
 cursors the AIR rewind extension needs. v2 uses `experimental/v2/unstable`,
 the draft API of the same release: `session/prompt` is an acceptance receipt
 with a `messageId`, turn completion is a `state_update`, and the update
-vocabulary is the newer draft one. The 2.13 protocol router negotiates both
+vocabulary is the newer draft one. The 2.15 protocol router negotiates both
 versions on one connection, and a repeated `initialize` may move the connection
 between them until another request is sent.
 

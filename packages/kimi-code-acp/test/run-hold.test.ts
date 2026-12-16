@@ -661,6 +661,89 @@ describe('a run and the background work its turn started', () => {
     expect(calls.stopped).toEqual(['call_1']);
   });
 
+  it('waits for a cancel and its task stop before submitting the next prompt', async () => {
+    let releaseCancel!: () => void;
+    let releaseStop!: () => void;
+    const order: string[] = [];
+    let nextPromptId: string | undefined;
+    const { bridge, emit } = bridgeWith(
+      {
+        cancel: () =>
+          new Promise<void>((resolve) => {
+            order.push('cancel');
+            releaseCancel = resolve;
+          }),
+        stopBackgroundTask: (taskId: string) =>
+          new Promise<void>((resolve) => {
+            order.push(`stop:${taskId}`);
+            releaseStop = resolve;
+          }),
+        prompt: (_input: unknown, options?: { promptId?: string }) => {
+          order.push('prompt');
+          nextPromptId = options?.promptId;
+          return Promise.resolve({ promptId: options?.promptId, state: 'running', steered: false });
+        },
+      },
+      { holdForTaskResults: true },
+    );
+    const command = foregroundCommand();
+    const first = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit(command.taskStarted);
+    emit(turnEnded());
+    await sleep(10);
+    expect(first.reason).toBe('end_turn');
+
+    order.length = 0;
+    bridge.cancel();
+    const second = observe(bridge.prompt('next') as Promise<string>);
+    await sleep(10);
+    expect(order).not.toContain('prompt');
+    releaseCancel();
+    await sleep(10);
+    expect(order).not.toContain('prompt');
+    releaseStop();
+    await sleep(10);
+    expect(order).toContain('prompt');
+    emit(turnStarted(2, { kind: 'user' }, nextPromptId));
+    emit(turnEnded(2));
+    await sleep(10);
+    expect(second.reason).toBe('end_turn');
+  });
+
+  it('reads the task log before the terminal closes on termination', async () => {
+    let output = 'first\n';
+    const { bridge, emit, notifications } = bridgeWith(
+      { getBackgroundTaskOutput: () => Promise.resolve(output) },
+      { shadowTerminals: true },
+    );
+    const command = foregroundCommand();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit(turnStarted());
+    emit(command.started);
+    emit({ ...command.taskStarted, info: { ...command.taskStarted.info, parentToolCallId: 'call_1' } });
+    emit(turnEnded());
+    await sleep(10);
+    expect(state.reason).toBe('end_turn');
+    output = 'first\nsecond\n';
+    emit(command.taskTerminated);
+    await sleep(10);
+    await bridge.flush();
+    const card = notifications
+      .map((notification) => notification.update as Record<string, unknown>)
+      .filter((update) => update['sessionUpdate'] === 'tool_call_update' && update['toolCallId'] === '1:call_1');
+    const terminal = card
+      .map(
+        (update) =>
+          ((update['_meta'] as Record<string, unknown> | undefined)?.['terminal_output'] as { data?: string } | undefined)
+            ?.data ?? '',
+      )
+      .join('');
+    expect(terminal).toBe('first\nsecond\n');
+    expect(card.at(-1)?.['status']).toBe('completed');
+  });
+
   it('does not settle a goal run when its background task ends', async () => {
     const { bridge, emit } = bridgeWith();
     const command = foregroundCommand();

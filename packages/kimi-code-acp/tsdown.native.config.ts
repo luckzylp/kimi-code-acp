@@ -21,6 +21,12 @@ export default defineConfig({
   platform: 'node',
   target: 'node24',
   plugins: [rawTextPlugin()],
+  // jsonc-parser's CommonJS entry loads its siblings with runtime require()
+  // calls that rolldown leaves unresolved in the single-file bundle; point it
+  // at the ESM build, whose static imports bundle normally.
+  alias: {
+    'jsonc-parser': 'jsonc-parser/lib/esm/main.js',
+  },
   deps: {
     alwaysBundle: [/^@moonshot-ai\//, /^@agentclientprotocol\//],
     neverBundle: [],
