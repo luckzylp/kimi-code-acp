@@ -12,6 +12,14 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.46.1] - 2026-12-22
+
+### Changed
+
+- The model select is always grouped by provider, including when only one
+  provider is configured, so a lone provider still shows its section header
+  instead of a flat list.
+
 ## [0.46.0] - 2026-12-22
 
 ### Changed
