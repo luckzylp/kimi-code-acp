@@ -12,6 +12,18 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-22
+
+### Changed
+
+- Pinned `@moonshot-ai/kimi-code@2.10.2` (`@moonshot-ai/kimi-code-sdk` 0.26.2,
+  `@moonshot-ai/agent-core-v2` 0.9.1); the ACP SDK remains at 2.15.0 (schema
+  v1.38.0 / v2.0.0-beta.7). The engine now awaits agent readiness before
+  admitting prompts, so a client-declared MCP server's tools are ready on the
+  first turn; 0.9.1 also keeps Anthropic `redacted_thinking` blocks redacted on
+  replay and stops re-reminding the model for description-only tool changes.
+  No adapter source changes were required for the pin.
+
 ## [0.45.0] - 2026-12-16
 
 ### Changed
