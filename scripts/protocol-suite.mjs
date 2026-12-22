@@ -551,22 +551,27 @@ const commandCases = [
   ['/title sets a title', '/title Suite Title', (text) => text.includes('Suite Title')],
   // `/title` with no argument generates; with nothing to generate from it says so.
   ['/title without text reports the missing prompt', '/title', (text) => text.includes('Could not generate a title')],
-  ['/add-dir adds a directory', '/add-dir /tmp', (text) => text.includes('Added /tmp')],
+  ['/add-dir adds a directory', (workDir) => {
+    const dir = join(workDir, 'extra-dir');
+    mkdirSync(dir, { recursive: true });
+    return `/add-dir ${dir}`;
+  }, (text, workDir) => text.includes(`Added ${join(workDir, 'extra-dir')}`)],
   ['/add-dir without a path explains usage', '/add-dir', (text) => text.includes('Usage: /add-dir')],
   ['/tasks lists background tasks', '/tasks', (text) => /background tasks|\[/i.test(text)],
   ['/mcp lists servers', '/mcp', (text) => /MCP server|No MCP/i.test(text)],
   ['/compact reports a refusal as a notice', '/compact', (text) => /Compaction requested|Command failed/i.test(text)],
 ];
 
-for (const [name, command, check] of commandCases) {
+for (const [name, commandOrPath, check] of commandCases) {
   test(name, async () => {
     await withAgent({ script: [{ kind: 'text', text: 'fallback' }] }, async ({ agent, provider, workDir }) => {
       await boot(agent);
       const sessionId = await newSession(agent, workDir);
+      const command = typeof commandOrPath === 'function' ? commandOrPath(workDir) : commandOrPath;
       const before = provider.requests.length;
       const { response, text } = await runCommand(agent, sessionId, command);
       if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
-      if (!check(text)) throw new Error(`unexpected answer: ${JSON.stringify(text.slice(0, 200))}`);
+      if (!check(text, workDir)) throw new Error(`unexpected answer: ${JSON.stringify(text.slice(0, 200))}`);
       if (command !== '/compact' && provider.requests.length !== before) {
         throw new Error('a local command reached the model');
       }
@@ -3441,8 +3446,10 @@ test('dropped commands are neither advertised nor callable', async () => {
     for (const name of advertised) {
       if (name.includes(':')) throw new Error(`plugin command advertised: ${name}`);
     }
-    const addDir = await runCommand(agent, sessionId, '/add-dir /tmp');
-    if (!addDir.text.includes('Added /tmp')) throw new Error(`/add-dir still runs? ${addDir.text.slice(0, 120)}`);
+    const dir = join(workDir, 'dropped-extra-dir');
+    mkdirSync(dir, { recursive: true });
+    const addDir = await runCommand(agent, sessionId, `/add-dir ${dir}`);
+    if (!addDir.text.includes(`Added ${dir}`)) throw new Error(`/add-dir still runs? ${addDir.text.slice(0, 120)}`);
   });
 });
 

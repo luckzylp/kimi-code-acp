@@ -447,8 +447,9 @@ verified end to end.** Present today:
   `elicitation.form`, `fs.*`), read once at `initialize`
 
 **Client-supplied MCP servers** are accepted, connected, and applied to the
-active session (engine 2.10.1), so a declared server's tools are available to
-the model on the first turn and `/mcp` lists the server as connected. See
+active session (engine 2.10.2), so a declared server's tools are available to
+the model on the first turn — the engine awaits readiness before admitting
+prompts — and `/mcp` lists the server as connected. See
 [`docs/protocol-coverage.md`](docs/protocol-coverage.md).
 
 ## Prerequisites

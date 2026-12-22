@@ -4,7 +4,7 @@ Audit of the adapter against the ACP schemas shipped with
 `@agentclientprotocol/sdk@2.15.0` (v1 uses its `unstable` surface,
 `schema/v1/schema.unstable.json` — schema v1.38.0; v2 uses
 `experimental/v2/unstable`, the `v2.0.0-beta.7` draft of the same release), as of
-`@moonshot-ai/kimi-code-acp@0.45.0` on `@moonshot-ai/kimi-code@2.10.1`.
+`@moonshot-ai/kimi-code-acp@0.46.0` on `@moonshot-ai/kimi-code@2.10.2`.
 
 Legend: **implemented** — advertised and handled; **not used** — the client
 capability exists, but this agent intentionally does not use it; **not
@@ -108,13 +108,13 @@ in v2.
 `addMcpServer(..., { persist: false })` before the session is registered, so
 the server is connected and `/mcp` lists it from the start. Since 2.10.1 the
 engine applies runtime MCP server changes to active sessions and announces the
-changed tool list without `/reload` or `/new`, so the tools are available to
-the model on the first turn (the earlier frozen tool baseline no longer keeps a
-late server out). An unpersisted server belongs to that session only; before
-2.9.0 it leaked into sibling sessions of the same directory. The public SDK
-exposes no way to pass `mcpServers` at session creation (the `klient` layer the
-official server uses does). stdio servers are declared with
-`environment_id: "local"`.
+changed tool list without `/reload` or `/new`, and 2.10.2 awaits agent readiness
+before admitting prompts, so the tools are available to the model on the first
+turn (the earlier frozen tool baseline no longer keeps a late server out). An
+unpersisted server belongs to that session only; before 2.9.0 it leaked into
+sibling sessions of the same directory. The public SDK exposes no way to pass
+`mcpServers` at session creation (the `klient` layer the official server uses
+does). stdio servers are declared with `environment_id: "local"`.
 
 ## Session updates
 
