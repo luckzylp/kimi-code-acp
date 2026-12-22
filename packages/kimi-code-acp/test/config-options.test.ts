@@ -162,7 +162,7 @@ describe('model config option', () => {
     ]);
   });
 
-  it('stays flat when only one provider is configured', () => {
+  it('groups the options even when only one provider is configured', () => {
     const option = modelOption(
       buildConfigOptions(
         [
@@ -174,8 +174,14 @@ describe('model config option', () => {
     );
 
     expect(option.options).toEqual([
-      { value: 'smitai/deepseek-flash', name: 'DeepSeek' },
-      { value: 'smitai/glm-5.4', name: 'GLM 5.4' },
+      {
+        group: 'smitai',
+        name: 'smitai',
+        options: [
+          { value: 'smitai/deepseek-flash', name: 'DeepSeek' },
+          { value: 'smitai/glm-5.4', name: 'GLM 5.4' },
+        ],
+      },
     ]);
   });
 
@@ -195,7 +201,7 @@ describe('model config option', () => {
     ]);
   });
 
-  it('emits options that match the v1 schema, grouped and flat', () => {
+  it('emits options that match the v1 schema, grouped', () => {
     for (const entries of [
       models,
       [{ id: 'a', name: 'A', provider: 'p', model: 'm' }],

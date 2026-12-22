@@ -85,8 +85,9 @@ type ModelSelectOptions = SessionConfigSelectOption[] | SessionConfigSelectGroup
  * (`models.*.provider`). Zed renders each group as a section header, so a
  * flat list of same-named models no longer hides which provider serves them.
  *
- * Returns the flat shape when only one group results: a lone header adds no
- * information, and flat options are what every older client understands.
+ * Always returns the grouped shape, even for a single provider: the picker
+ * keeps showing which provider the models belong to instead of losing that
+ * label whenever there is only one group.
  */
 function modelSelectOptions(models: readonly ModelEntry[]): ModelSelectOptions {
   const toOption = (model: ModelEntry): SessionConfigSelectOption => ({
@@ -100,7 +101,6 @@ function modelSelectOptions(models: readonly ModelEntry[]): ModelSelectOptions {
     if (options === undefined) groups.set(key, [toOption(model)]);
     else options.push(toOption(model));
   }
-  if (groups.size <= 1) return models.map(toOption);
   return [...groups].map(([group, options]) => ({
     group,
     name: providerLabel(group),
