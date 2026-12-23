@@ -37,6 +37,21 @@ const v1ConfigOption = {
   options: [{ value: 'fake', name: 'fake', description: 'the fake model' }],
 };
 
+const v1GroupedConfigOption = {
+  type: 'select',
+  id: 'model',
+  name: 'Model',
+  category: 'model',
+  currentValue: 'fake',
+  options: [
+    {
+      group: 'other',
+      name: 'other',
+      options: [{ value: 'fake', name: 'fake' }],
+    },
+  ],
+};
+
 const v1Notifications: Record<string, unknown>[] = [
   { sessionUpdate: 'user_message_chunk', messageId: 'u1', content: { type: 'text', text: 'hello' } },
   { sessionUpdate: 'agent_message_chunk', messageId: 'a1', content: { type: 'text', text: 'hi' } },
@@ -154,9 +169,14 @@ describe('v2 wire contract', () => {
   });
 
   it('every config option matches the v2 schema', () => {
-    for (const option of toV2ConfigOptions([v1ConfigOption])) {
+    for (const option of toV2ConfigOptions([v1ConfigOption, v1GroupedConfigOption])) {
       expectValid(zod['zSessionConfigOption'], option, 'config option');
     }
+    const [grouped] = toV2ConfigOptions([v1GroupedConfigOption]);
+    expect((grouped?.['options'] as Record<string, unknown>[])[0]).toMatchObject({
+      groupId: 'other',
+      name: 'other',
+    });
   });
 
   it('every translated session update matches the v2 schema', () => {

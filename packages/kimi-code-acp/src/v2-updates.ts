@@ -167,6 +167,18 @@ export function toV2Updates(notification: SessionNotification): V2Update[] {
   }
 }
 
+/** v1 grouped options carry `group`; the v2 draft renamed that identifier to `groupId`. */
+function toV2SelectOptions(options: unknown): unknown {
+  if (!Array.isArray(options)) return options;
+  return options.map((option) => {
+    if (typeof option !== 'object' || option === null) return option;
+    const record = option as Record<string, unknown>;
+    if (typeof record['group'] !== 'string') return record;
+    const { group, ...rest } = record;
+    return { groupId: group, ...rest };
+  });
+}
+
 /** v1 config options → v2 (`configId` instead of `id`). */
 export function toV2ConfigOptions(options: readonly Record<string, unknown>[]): Record<string, unknown>[] {
   return options.map((option) => ({
@@ -175,7 +187,7 @@ export function toV2ConfigOptions(options: readonly Record<string, unknown>[]): 
     name: option['name'],
     ...(option['category'] === undefined ? {} : { category: option['category'] }),
     currentValue: option['currentValue'],
-    options: option['options'],
+    options: toV2SelectOptions(option['options']),
   }));
 }
 
