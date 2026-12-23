@@ -18,7 +18,7 @@
 import type { AuthMethod } from '@agentclientprotocol/sdk/unstable';
 import { createKimiHarness, type KimiHarness } from '@moonshot-ai/kimi-code-sdk';
 
-import { AGENT_NAME, VERSION } from './version';
+import { KIMI_CODE_IDENTITY } from './version';
 
 export const LOGIN_METHOD_ID = 'login';
 
@@ -34,9 +34,7 @@ export function terminalAuthMethod(): AuthMethod {
 }
 
 function harness(): KimiHarness {
-  return createKimiHarness({
-    identity: { productName: AGENT_NAME, version: VERSION, platform: 'kimi_acp' },
-  });
+  return createKimiHarness({ identity: KIMI_CODE_IDENTITY });
 }
 
 /**

@@ -106,6 +106,14 @@ async function turnScenario() {
     if (provider.requests.length !== 1) throw new Error(`expected one model request, saw ${provider.requests.length}`);
     if (!provider.requests[0].body.includes('say hello')) throw new Error('the model request did not carry the prompt');
     ok('one model request carried the prompt');
+
+    // Magpie identifies the client behind a gateway request by its User-Agent
+    // prefix (`kimi-code-cli`, the official CLI's product name).
+    const userAgent = provider.requests[0].headers['user-agent'];
+    if (!/^kimi-code-cli\/\d+\.\d+\.\d+$/.test(userAgent ?? '')) {
+      throw new Error(`unexpected model request User-Agent: ${JSON.stringify(userAgent)}`);
+    }
+    ok(`model request User-Agent ${userAgent}`);
   });
 }
 

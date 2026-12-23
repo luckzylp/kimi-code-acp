@@ -151,7 +151,7 @@ import {
 import { questionAnswersFromElicitation, questionFormRequest } from './questions';
 import { displayTitle, SessionBridge } from './session';
 import { acpToolCallId, toolKind } from './tool-calls';
-import { ACP_AGENT_NAME, AGENT_NAME, VERSION } from './version';
+import { ACP_AGENT_NAME, AGENT_NAME, KIMI_CODE_IDENTITY, VERSION } from './version';
 
 /** ACP protocol version this adapter speaks. Zed negotiates down from v2 on its own. */
 const PROTOCOL_VERSION = 1;
@@ -468,9 +468,7 @@ async function readQuota(state: AgentState): Promise<QuotaPool[]> {
 }
 
 export async function harnessOf(state: AgentState): Promise<KimiHarness> {
-  state.harness ??= createKimiHarness({
-    identity: { productName: AGENT_NAME, version: VERSION, platform: 'kimi_acp' },
-  });
+  state.harness ??= createKimiHarness({ identity: KIMI_CODE_IDENTITY });
   return state.harness;
 }
 

@@ -12,6 +12,17 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.46.4] - 2026-12-23
+
+### Fixed
+
+- Kimi API requests now carry the official host identity from the `kimi` CLI:
+  `User-Agent: kimi-code-cli/<version>` and `X-Msh-Platform: kimi_code_cli`
+  (previously `kimi-acp/...` and `kimi_acp`). Magpie matches the
+  `kimi-code-cli` User-Agent prefix to its Kimi agent, so its gateway now
+  classifies these requests as Kimi Code and shows the Kimi name and icon. The
+  end-to-end turn test asserts the outbound User-Agent.
+
 ## [0.46.3] - 2026-12-23
 
 ### Fixed
