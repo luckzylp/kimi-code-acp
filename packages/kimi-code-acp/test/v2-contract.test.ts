@@ -4,6 +4,7 @@ import { readV2Capabilities } from '../src/capabilities';
 import { quotaPools } from '../src/quota';
 import { initializeResponse } from '../src/v2';
 import { stateUpdate, toV2ConfigOptions, toV2Updates } from '../src/v2-updates';
+import { VERSION } from '../src/version';
 
 type Schema = { safeParse: (value: unknown) => { success: boolean; error?: { issues: unknown } } };
 
@@ -95,6 +96,7 @@ const v1Notifications: Record<string, unknown>[] = [
 describe('v2 wire contract', () => {
   it('initialize response matches the v2 schema', () => {
     expectValid(zod['zInitializeResponse'], initializeResponse(), 'initialize');
+    expect(initializeResponse().info).toEqual({ name: 'Kimi Code', title: 'Kimi Code', version: VERSION });
   });
 
   it('advertises a terminal auth method only when the client supports one', () => {

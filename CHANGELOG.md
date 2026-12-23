@@ -12,6 +12,15 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.46.2] - 2026-12-23
+
+### Changed
+
+- The ACP handshake identifies the agent as `Kimi Code` in both v1 `agentInfo`
+  and v2 `info` (name and title), matching the official agent instead of
+  `kimi-acp` / `kimi-code`. The CLI binary and `--version` output remain
+  `kimi-acp`.
+
 ## [0.46.1] - 2026-12-22
 
 ### Changed

@@ -53,7 +53,7 @@ import { McpBridge } from './mcp-bridge';
 import { listProviders } from './providers';
 import { parseSteerRequest, STEER_METHOD } from './steering';
 import { stateUpdate, toV2ConfigOptions } from './v2-updates';
-import { AGENT_NAME, VERSION } from './version';
+import { ACP_AGENT_NAME, AGENT_NAME, VERSION } from './version';
 
 const V2_PROTOCOL_VERSION = 2;
 
@@ -189,7 +189,7 @@ function initialize(state: AgentState, params: v2.InitializeRequest): v2.Initial
 export function initializeResponse(capabilities?: ClientCapabilities): v2.InitializeResponse {
   return {
     protocolVersion: V2_PROTOCOL_VERSION,
-    info: { name: AGENT_NAME, title: 'kimi-code', version: VERSION },
+    info: { name: ACP_AGENT_NAME, title: ACP_AGENT_NAME, version: VERSION },
     capabilities: {
       session: {
         prompt: { image: {}, embeddedContext: {} },

@@ -136,7 +136,7 @@ describe('v1 wire contract', () => {
 
   it('advertises a terminal auth method only when the client supports one', () => {
     const bare = initializeResponse();
-    expect(bare.agentInfo).toEqual({ name: 'kimi-acp', title: 'kimi-code', version: VERSION });
+    expect(bare.agentInfo).toEqual({ name: 'Kimi Code', title: 'Kimi Code', version: VERSION });
     expect(bare.authMethods).toEqual([]);
 
     const terminal = initializeResponse(readClientCapabilities({ auth: { terminal: true } }));

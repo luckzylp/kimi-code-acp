@@ -151,7 +151,7 @@ import {
 import { questionAnswersFromElicitation, questionFormRequest } from './questions';
 import { displayTitle, SessionBridge } from './session';
 import { acpToolCallId, toolKind } from './tool-calls';
-import { AGENT_NAME, VERSION } from './version';
+import { ACP_AGENT_NAME, AGENT_NAME, VERSION } from './version';
 
 /** ACP protocol version this adapter speaks. Zed negotiates down from v2 on its own. */
 const PROTOCOL_VERSION = 1;
@@ -359,7 +359,7 @@ export function initializeResponse(capabilities?: ClientCapabilities): Initializ
       : {};
   return {
     protocolVersion: PROTOCOL_VERSION,
-    agentInfo: { name: AGENT_NAME, title: 'kimi-code', version: VERSION },
+    agentInfo: { name: ACP_AGENT_NAME, title: ACP_AGENT_NAME, version: VERSION },
     agentCapabilities: {
       loadSession: true,
       promptCapabilities: { image: true, embeddedContext: true },
