@@ -12,6 +12,15 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.46.3] - 2026-12-23
+
+### Fixed
+
+- v2 `configOptions` translate v1 grouped options from `group` to the draft's
+  `groupId` field. Since 0.46.1 grouped a single-provider model list too, every
+  v2 `session/new`, `session/resume` and `session/fork` response failed v2
+  schema validation; the model option now validates with its provider group.
+
 ## [0.46.2] - 2026-12-23
 
 ### Changed
