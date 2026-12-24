@@ -12,6 +12,31 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-24
+
+### Changed
+
+- Pinned `@moonshot-ai/kimi-code@2.11.0` (`@moonshot-ai/kimi-code-sdk` 0.27.0,
+  `@moonshot-ai/agent-core-v2` 0.10.0, `@moonshot-ai/acp-server` 0.1.0); the
+  ACP SDK remains at 2.15.0 (schema v1.38.0 / v2.0.0-beta.7). Upstream adds
+  mid-turn steering to its official ACP surface (the adapter's
+  `_session/steering` extension already forwards to the same engine steer
+  path), experimental tool approval review (`auto_review`), blocking
+  `TaskOutput` waits, and retires `WaitFor` for new sessions.
+
+### Fixed
+
+- A prompt sent right after `session/cancel` now waits for a stopped background
+  task's `background.task.terminated` event before submission (capped at two
+  seconds). On 2.11.0 the stop RPC resolves before that event reaches the
+  adapter, and submitting earlier made the engine run the prompt as an empty
+  turn ahead of the killed task's notification turn.
+- `session/list`, `_session/batch_get` and `_session/list/changes` report each
+  session's `cwd` in host path form, resolving the engine's forward-slash
+  normalized `workDir` on Windows. List subscriptions also compare normalized
+  paths, so a client subscribing with `C:\...` still receives row changes for
+  rows the engine reports as `C:/...`.
+
 ## [0.46.4] - 2026-12-23
 
 ### Fixed
