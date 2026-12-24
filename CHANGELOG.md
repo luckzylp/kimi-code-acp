@@ -12,6 +12,18 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+### Fixed
+
+- `session/load` of a live session no longer drops its transcript when the
+  session still has work or its journal replay comes back empty. A busy session
+  (running turn, background task or subagent) replays its in-memory context
+  instead of stopping that work; an idle session retries a leaked live handle's
+  empty replay from its journal. Switching models in Zed rebuilds the thread
+  through this path, and no longer shows an empty, new-session-looking history.
+- A model or config option switch always republishes `usage_update`, even when
+  the context numbers are unchanged, so the client's context indicator does not
+  disappear after switching between two models until the agent is reloaded.
+
 ## [0.47.0] - 2026-12-24
 
 ### Changed

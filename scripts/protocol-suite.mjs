@@ -1032,6 +1032,84 @@ test('session/set_model switches the model like set_config_option', async () => 
   );
 });
 
+test('session/load after a model switch replays history and keeps the model', async () => {
+  await withAgent(
+    {
+      script: [
+        { kind: 'text', text: 'The password is BANANA.' },
+        { kind: 'text', text: 'the other model answered' },
+      ],
+      setupHome: (homeDir) => {
+        const configPath = join(homeDir, 'config.toml');
+        const baseUrl = /baseUrl = "([^"]+)"/.exec(readFileSync(configPath, 'utf8'))?.[1];
+        appendFileSync(
+          configPath,
+          `\n[models.other]\nname = "other-model"\nprotocol = "openai"\nbaseUrl = "${baseUrl}"\napiKey = "test-token"\nmaxContextSize = 262144\n`,
+        );
+      },
+    },
+    async ({ agent, provider, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'remember BANANA');
+      await agent.request('session/set_config_option', { sessionId, configId: 'model', value: 'other' }, 30_000);
+      const before = updates(agent).length;
+      // A client that rebuilds its thread around the model switch loads the
+      // live session again; it must replay the conversation, not blank it.
+      const loaded = await agent.request('session/load', { sessionId, cwd: workDir, mcpServers: [] }, 30_000);
+      const replayed = updates(agent).slice(before);
+      const text = replayed
+        .filter((update) => ['user_message_chunk', 'agent_message_chunk'].includes(update.sessionUpdate))
+        .map((update) => update.content?.text ?? '')
+        .join('\n');
+      if (!text.includes('remember BANANA') || !text.includes('The password is BANANA.')) {
+        throw new Error(`the load replayed no history: ${text.slice(0, 200)}`);
+      }
+      const model = (loaded.configOptions ?? []).find((option) => option.id === 'model');
+      if (model?.currentValue !== 'other') throw new Error(`the loaded model is ${JSON.stringify(model?.currentValue)}`);
+      const response = await prompt(agent, sessionId, 'what did I say?');
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+      const body = provider.requests.at(-1)?.body ?? '';
+      if (!body.includes('BANANA')) throw new Error('the loaded session lost the history');
+      if (JSON.parse(body).model !== 'other-model') throw new Error(`the next request used ${JSON.parse(body).model}`);
+    },
+  );
+});
+
+test('session/load while a background task runs replays live history', async () => {
+  await withAgent(
+    {
+      script: [
+        {
+          kind: 'tool',
+          id: 'call_bg',
+          name: 'Bash',
+          arguments: JSON.stringify({ command: 'sleep 10', run_in_background: true, description: 'slow task' }),
+        },
+        { kind: 'text', text: 'background task launched' },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'keep BANANA in mind');
+      const before = updates(agent).length;
+      // The live session still has a background task, so reloading its journal
+      // would kill it; the load must replay the in-memory context instead.
+      await agent.request('session/load', { sessionId, cwd: workDir, mcpServers: [] }, 30_000);
+      const text = updates(agent)
+        .slice(before)
+        .filter((update) => ['user_message_chunk', 'agent_message_chunk'].includes(update.sessionUpdate))
+        .map((update) => update.content?.text ?? '')
+        .join('\n');
+      if (!text.includes('keep BANANA in mind') || !text.includes('background task launched')) {
+        throw new Error(`the busy load replayed no history: ${text.slice(0, 200)}`);
+      }
+      await agent.request('session/close', { sessionId }, 10_000);
+    },
+  );
+});
+
 test('session/fork yields a working session and delete removes it', async () => {
   await withAgent({ script: [{ kind: 'text', text: 'one' }, { kind: 'text', text: 'two' }] }, async ({ agent, workDir }) => {
     await boot(agent);
@@ -1702,6 +1780,9 @@ test('set_config_option switches the model and rejects unknown ids', async () =>
   await withAgent({ script: [] }, async ({ agent, workDir }) => {
     await boot(agent);
     const sessionId = await newSession(agent, workDir);
+    const usages = () => updates(agent).filter((update) => update.sessionUpdate === 'usage_update');
+    await waitFor(() => usages().length > 0, 'initial usage update');
+    const beforeUsage = usages().length;
     const configured = await agent.request('session/set_config_option', {
       sessionId,
       configId: 'model',
@@ -1712,6 +1793,10 @@ test('set_config_option switches the model and rejects unknown ids', async () =>
     if (!updates(agent).some((update) => update.sessionUpdate === 'config_option_update')) {
       throw new Error('no config_option_update');
     }
+    // A model switch republishes the context snapshot even when the numbers
+    // happen to be unchanged (same window, same usage), so the picker never
+    // drops its context indicator until the agent is reloaded.
+    await waitFor(() => usages().length > beforeUsage, 'usage update after the model switch', 10_000);
     await expectReject(
       agent.request('session/set_config_option', { sessionId, configId: 'nope', value: 'x' }),
       'an unknown config option',

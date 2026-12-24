@@ -129,6 +129,7 @@ import {
   firstTypedPrompt,
   firstUserText,
   projectReplay,
+  recordsFromContextHistory,
   replayedTurnIndexByMessageId,
   replayedUserMessageIds,
   type ReplayRecord,
@@ -879,6 +880,26 @@ export async function loadSession(state: AgentState, params: LoadSessionRequest)
     }
     await attachClientMcpServers(session, params.mcpServers ?? []);
     records = (session.getResumeState()?.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
+    // A handle still live in the SDK (for example one whose close failed) comes
+    // back with an empty creation-time resume state. Reload it from its journal
+    // instead of accepting the empty replay as the transcript.
+    if (records.length === 0) {
+      const resumed = session.getResumeState()?.agents?.['main'];
+      const turned =
+        (resumed?.userTurnCount ?? 0) > 0 || session.summary?.lastPrompt !== undefined;
+      if (turned) {
+        try {
+          const reloaded = await session.reloadSession();
+          const reloadedRecords = (reloaded.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
+          if (reloadedRecords.length > 0) records = reloadedRecords;
+        } catch (error) {
+          log.warn('acp: session/load empty replay reload failed', {
+            sessionId: params.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
   }
   const entry = await registerSession(state, session);
   keepExistingTitle(entry);
@@ -927,12 +948,36 @@ export async function loadSession(state: AgentState, params: LoadSessionRequest)
 async function replayOfLiveSession(
   entry: SessionEntry,
 ): Promise<{ records: ReplayRecord[]; skipped: boolean }> {
-  // Reloading closes and resumes the engine session, which would kill a
-  // running command. A load must not do that, so live work wins over a replay.
-  if (entry.bridge.hasLiveWork()) {
-    log.warn('acp: session/load while the live session has work; history not replayed', {
+  let reloadError: unknown;
+  if (!entry.bridge.hasLiveWork()) {
+    try {
+      const summary = await entry.session.reloadSession();
+      const records = (summary.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[];
+      if (records.length > 0) return { records, skipped: false };
+      // An empty journal replay for a live handle is the same failure mode a
+      // close/load pair used to hit; prefer the live context over blanking it.
+      const fallback = await contextReplay(entry);
+      if (fallback.length > 0) return { records: fallback, skipped: false };
+      return { records, skipped: false };
+    } catch (error) {
+      reloadError = error;
+      log.warn('acp: live session reload failed; replaying live context', {
+        sessionId: entry.session.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  } else {
+    // Reloading closes and resumes the engine session, which would kill a
+    // running turn or background command. Replay the in-memory context instead,
+    // so a client that rebuilds its thread around a model switch still gets
+    // the conversation while the live work keeps running.
+    log.info('acp: session/load while the live session has work; replaying live context', {
       sessionId: entry.session.id,
     });
+  }
+  const records = await contextReplay(entry);
+  if (records.length > 0) return { records, skipped: false };
+  if (entry.bridge.hasLiveWork()) {
     await entry.bridge.notify(
       'warning',
       'History not replayed',
@@ -940,8 +985,22 @@ async function replayOfLiveSession(
     );
     return { records: [], skipped: true };
   }
-  const summary = await entry.session.reloadSession();
-  return { records: (summary.agents?.['main']?.replay ?? []) as unknown as ReplayRecord[], skipped: false };
+  if (reloadError !== undefined) throw reloadError;
+  return { records: [], skipped: false };
+}
+
+/** Replay a live session's in-memory context without reloading its journal. */
+async function contextReplay(entry: SessionEntry): Promise<ReplayRecord[]> {
+  try {
+    const context = await entry.session.getContext();
+    return recordsFromContextHistory(context.history);
+  } catch (error) {
+    log.warn('acp: failed to read live context for replay', {
+      sessionId: entry.session.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  }
 }
 
 /**
@@ -1256,7 +1315,7 @@ export async function setConfigOption(
     // from a switch on an idle session.
     turnActive: entry.bridge.isBusy(),
   });
-  void entry.bridge.emitUsage();
+  void entry.bridge.emitUsage({ force: true });
   return { configOptions };
 }
 

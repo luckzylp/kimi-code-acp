@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { projectReplay, type ReplayRecord } from '../src/replay';
+import { projectReplay, recordsFromContextHistory, type ReplayRecord } from '../src/replay';
 
 /**
  * `session/load` replay (#5510, #5617): the stored context is the engine's
@@ -229,5 +229,20 @@ describe('a replayed tool call', () => {
     ];
     const card = updates(records).find((update) => update['sessionUpdate'] === 'tool_call');
     expect(card?.['locations']).toBeUndefined();
+  });
+});
+
+describe('recordsFromContextHistory', () => {
+  it('keeps conversation messages, numbers user turns and skips system/partial entries', () => {
+    const records = recordsFromContextHistory([
+      { role: 'system', content: [{ type: 'text', text: 'rules' }] },
+      { role: 'user', id: 'u1', content: [{ type: 'text', text: 'first' }], origin: { kind: 'user' } },
+      { role: 'assistant', id: 'a1', content: [{ type: 'text', text: 'answer' }], toolCalls: [] },
+      { role: 'assistant', id: 'a2', partial: true, content: [{ type: 'text', text: 'stream' }], toolCalls: [] },
+      { role: 'user', id: 'u2', content: [{ type: 'text', text: 'second' }], origin: { kind: 'user' } },
+    ]);
+    expect(records.map((record) => record.turnId)).toEqual([1, undefined, 2]);
+    expect(records).toHaveLength(3);
+    expect(chunks(records)).toEqual(['first', 'second']);
   });
 });

@@ -132,6 +132,35 @@ export function stripInjectedMarkers(text: string): string {
   return result;
 }
 
+/**
+ * Turn a live session's current context messages into replay records, for a
+ * `session/load` that arrives while the session still has work (a running turn
+ * or a background task). Reloading the journal would close the live session
+ * and stop that work; the in-memory context carries the same conversation
+ * facts without touching it. Partially streamed messages are skipped, and user
+ * messages are numbered in turn order for fork/rewind indexes.
+ */
+export function recordsFromContextHistory(history: readonly unknown[]): ReplayRecord[] {
+  const records: ReplayRecord[] = [];
+  let turnId = 0;
+  for (const raw of history) {
+    if (typeof raw !== 'object' || raw === null) continue;
+    const message = raw as ReplayMessage & { readonly partial?: unknown };
+    if (typeof message.role !== 'string' || message.role === 'system') continue;
+    if (message.partial === true) continue;
+    const record: { type: string; message: ReplayMessage; turnId?: number } = {
+      type: 'message',
+      message,
+    };
+    if (message.role === 'user') {
+      turnId += 1;
+      record.turnId = turnId;
+    }
+    records.push(record as ReplayRecord);
+  }
+  return records;
+}
+
 /** Project the persisted replay of one agent into ACP notifications, in order. */
 export function projectReplay(
   sessionId: string,
