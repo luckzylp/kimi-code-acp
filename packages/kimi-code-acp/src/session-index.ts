@@ -8,7 +8,7 @@
  * Archive/unarchive stay unimplemented (the public SDK exposes no archive
  * mutation), so this adapter advertises only the capabilities it serves.
  */
-import { isAbsolute } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import type { KimiHarness } from '@moonshot-ai/kimi-code-sdk';
@@ -74,7 +74,7 @@ export function parseSubscribeRequest(params: unknown): SubscribeRequest {
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) {
     throw RequestError.invalidParams({ cwd }, 'params require an absolute cwd');
   }
-  return { cwd };
+  return { cwd: resolve(cwd) };
 }
 
 export function parseUnsubscribeRequest(params: unknown): UnsubscribeRequest {
@@ -95,7 +95,7 @@ export function sessionRow(summary: {
 }): SessionRow {
   return {
     sessionId: summary.id,
-    cwd: summary.workDir,
+    cwd: resolve(summary.workDir),
     additionalDirectories: summary.additionalDirs ?? [],
     ...(summary.title === undefined || summary.title.length === 0 ? {} : { title: summary.title }),
     updatedAt: new Date(summary.updatedAt).toISOString(),

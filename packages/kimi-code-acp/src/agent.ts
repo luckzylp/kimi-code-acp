@@ -74,7 +74,7 @@ import {
   type RenameRequest,
 } from './air-extension';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 
 import { LOGIN_METHOD_ID, terminalAuthMethod } from './auth';
 import {
@@ -1042,7 +1042,7 @@ export async function listSessions(state: AgentState, params: ListSessionsReques
         const title = displayTitle(summary);
         return {
           sessionId: summary.id,
-          cwd: summary.workDir,
+          cwd: resolve(summary.workDir),
           ...(title === undefined ? {} : { title }),
           updatedAt: new Date(summary.updatedAt).toISOString(),
         };

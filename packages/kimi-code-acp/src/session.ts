@@ -308,6 +308,12 @@ export class SessionBridge {
   private lastPlan: TodoLike[] | undefined;
   /** Main-agent processes/subagents still running: cancel/close can stop them. */
   private readonly backgroundTasks = new Set<string>();
+  /**
+   * Callbacks waiting for a task's `background.task.terminated` event. The
+   * engine's stop RPC can resolve before that event has been delivered, so a
+   * prompt sent right after a cancel waits for it before being submitted.
+   */
+  private readonly taskTerminationWaiters = new Map<string, Array<() => void>>();
   /** Output polling timers for running background tasks, by task id. */
   private readonly taskOutputTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /**
@@ -1874,10 +1880,19 @@ export class SessionBridge {
     // not only at start) keeps a bookkeeping task from holding a v1 run open.
     if (info.kind !== 'process' && info.kind !== 'agent') return;
     this.backgroundTasks.delete(taskId);
+    this.resolveTaskTermination(taskId);
     // The result turn starts at the next boundary, possibly in the same tick
     // as the turn end; remember it even if the notice arrives after.
     this.taskEndedSinceTurn = true;
     this.settleWhenTasksDone();
+  }
+
+  /** Wake callers waiting for a stopped task's termination event. */
+  private resolveTaskTermination(taskId: string): void {
+    const waiters = this.taskTerminationWaiters.get(taskId);
+    if (waiters === undefined) return;
+    this.taskTerminationWaiters.delete(taskId);
+    for (const resolve of waiters) resolve();
   }
 
   /** Start polling a running task's log into its terminal card. */
@@ -2015,13 +2030,31 @@ export class SessionBridge {
   }
 
   /** Stop one task the session started. Detached work has no turn to cancel. */
-  private stopTask(taskId: string): Promise<void> {
-    return this.options.session.stopBackgroundTask(taskId).catch((error: unknown) => {
+  private async stopTask(taskId: string): Promise<void> {
+    await this.options.session.stopBackgroundTask(taskId).catch((error: unknown) => {
       log.warn('acp: failed to stop a background task', {
         sessionId: this.sessionId,
         taskId,
         error: describe(error),
       });
+    });
+    // The stop RPC settles the handler, but the session learns that the task
+    // ended from `background.task.terminated`; submitting a prompt before that
+    // event lands lets the engine run it as an empty turn ahead of the task's
+    // notification turn. Wait for the event, with a short cap so a dropped
+    // notification cannot keep a cancel hanging.
+    if (!this.backgroundTasks.has(taskId)) return;
+    await new Promise<void>((resolve) => {
+      const waiters = this.taskTerminationWaiters.get(taskId) ?? [];
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(done, 2_000);
+      timer.unref?.();
+      waiters.push(done);
+      this.taskTerminationWaiters.set(taskId, waiters);
     });
   }
 

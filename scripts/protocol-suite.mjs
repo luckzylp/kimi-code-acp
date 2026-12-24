@@ -77,10 +77,19 @@ function updates(agent) {
 }
 
 function lastText(agent) {
-  return updates(agent)
-    .filter((update) => update.sessionUpdate === 'agent_message_chunk')
-    .map((update) => update.content?.text ?? '')
-    .join('\n');
+  let text = '';
+  let messageId;
+  for (const update of updates(agent)) {
+    if (update.sessionUpdate !== 'agent_message_chunk') continue;
+    const chunk = update.content?.text ?? '';
+    const id = update.messageId;
+    // Chunks of one message render contiguously; a newline only separates
+    // distinct messages even when coalescing split the same answer in two.
+    if (text.length > 0 && (id === undefined ? messageId !== undefined : id !== messageId)) text += '\n';
+    text += chunk;
+    messageId = id;
+  }
+  return text;
 }
 
 async function waitFor(predicate, what, timeoutMs = 15_000) {

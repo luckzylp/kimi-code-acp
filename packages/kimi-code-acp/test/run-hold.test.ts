@@ -705,6 +705,11 @@ describe('a run and the background work its turn started', () => {
     expect(order).not.toContain('prompt');
     releaseStop();
     await sleep(10);
+    // The engine's stop RPC can resolve before the termination event lands;
+    // the prompt waits for the event, not just the RPC.
+    expect(order).not.toContain('prompt');
+    emit(command.taskTerminated);
+    await sleep(10);
     expect(order).toContain('prompt');
     emit(turnStarted(2, { kind: 'user' }, nextPromptId));
     emit(turnEnded(2));
