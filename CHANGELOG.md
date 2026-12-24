@@ -12,6 +12,8 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.47.1] - 2026-12-24
+
 ### Fixed
 
 - `session/load` of a live session no longer drops its transcript when the
