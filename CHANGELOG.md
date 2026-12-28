@@ -12,6 +12,15 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-28
+
+### Changed
+
+- Pinned `@moonshot-ai/kimi-code@2.11.1` (`@moonshot-ai/kimi-code-sdk` 0.27.0,
+  `@moonshot-ai/agent-core-v2` 0.10.1, `@moonshot-ai/acp-server` 0.1.0); the
+  ACP SDK remains at 2.15.0 (schema v1.38.0 / v2.0.0-beta.7). The upstream
+  patch optimizes prompts; no adapter source changes were required.
+
 ## [0.47.1] - 2026-12-24
 
 ### Fixed
