@@ -12,6 +12,48 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-31
+
+### Changed
+
+- Pinned `@moonshot-ai/kimi-code@2.12.0` (`@moonshot-ai/kimi-code-sdk` 0.28.0,
+  `@moonshot-ai/agent-core-v2` 0.11.0, `@moonshot-ai/acp-server` 0.2.0); the
+  ACP SDK remains at 2.15.0 (schema v1.38.0 / v2.0.0-beta.7).
+- The harness now boots with `clientKind: 'acp'`, matching the official ACP
+  server: prompt prediction stays off unless config enables it, and the engine
+  keeps ACP visibility for sessions and tools.
+- Incoming frames are handled in arrival order (one tick between messages), so a
+  prompt starts before a cancel right behind it and a close completes before a
+  reopen that follows.
+
+### Added
+
+- Absorbed official ACP fixes from upstream 2.12.0:
+  - Replayed sessions restore tool-card titles, edit diffs, images, mentions,
+    and multi-line text separation; unanswered calls close as failed instead of
+    spinning, and a replayed Read opens at its starting line.
+  - Tool results render multi-part content and inline images instead of raw
+    JSON; a completed edit keeps its diff on the card; live output truncation
+    never splits a surrogate pair; repeated tool-call ids after compaction get
+    their own cards.
+  - A reply cut off by the model's output limit answers `max_tokens`.
+  - Model switches validate the model (`-32602` for an unknown alias) and start
+    at the thinking level a new session on that model would use; the model
+    picker labels a missing current model `(unavailable)`; Plan mode's
+    description matches the official one; entering Plan when already on is
+    idempotent.
+  - `session/list` follows symbolic links when matching `cwd` and reports
+    `additionalDirectories`; `session/new`, `session/load` and `session/resume`
+    reject a non-absolute or missing directory, and load/resume refuse a session
+    bound to another directory. Load/resume/close/delete are serialized per
+    session.
+  - Configuration diagnostics, session warnings (AGENTS.md, missing additional
+    directories, managed policy fallbacks), failed MCP servers and blocked or
+    failed hooks reach the editor as notices; attachments the model cannot read
+    are reported as left out.
+  - Permission cards include MCP arguments and written file content; a subagent
+    approval names its task and its card closes when the child call ends.
+
 ## [0.48.0] - 2026-12-28
 
 ### Changed
