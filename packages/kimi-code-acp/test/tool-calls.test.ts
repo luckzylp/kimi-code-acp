@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ToolCalls, resultContent } from '../src/tool-calls';
+import { ToolCalls, resultContent, toolCallLocations, toolKind, trimLeadingSurrogate } from '../src/tool-calls';
 
 describe('resultContent', () => {
   it('fences a command result so it reads as code, like the command does', () => {
@@ -22,6 +22,76 @@ describe('resultContent', () => {
   it('keeps a non-command result as prose', () => {
     const [content] = resultContent('plain text');
     expect(content).toEqual({ type: 'content', content: { type: 'text', text: 'plain text' } });
+  });
+
+  it('renders a multi-part result with its image block instead of JSON', () => {
+    const content = resultContent(
+      [
+        { type: 'text', text: 'screenshot:' },
+        { type: 'image_url', imageUrl: { url: 'data:image/png;base64,AAAA' } },
+      ],
+      { images: new Map([['data:image/png;base64,AAAA', { mimeType: 'image/png', data: 'AAAA' }]]) },
+    );
+    expect(content).toEqual([
+      { type: 'content', content: { type: 'text', text: 'screenshot:' } },
+      { type: 'content', content: { type: 'image', mimeType: 'image/png', data: 'AAAA' } },
+    ]);
+  });
+
+  it('does not cut a surrogate pair off the start of a truncated result', () => {
+    expect(trimLeadingSurrogate('\ude00ok')).toBe('ok');
+    expect(trimLeadingSurrogate('ok')).toBe('ok');
+  });
+});
+
+describe('toolKind and locations', () => {
+  it('classifies searches, fetches and plan switching like the official server', () => {
+    expect(toolKind('Glob')).toBe('search');
+    expect(toolKind('Grep')).toBe('search');
+    expect(toolKind('FetchURL')).toBe('fetch');
+    expect(toolKind('ExitPlanMode')).toBe('switch_mode');
+    expect(toolKind('Read')).toBe('read');
+  });
+
+  it('opens a Read at the line the model started reading from', () => {
+    const locations = toolCallLocations(
+      { file_path: import.meta.filename, line_offset: 12 },
+      undefined,
+      import.meta.dirname,
+      'Read',
+    );
+    expect(locations).toEqual([{ path: import.meta.filename, line: 12 }]);
+  });
+
+  it('keeps the diff on a completed edit card', () => {
+    const emitted: Array<{ update: { status?: string; content?: unknown[] } }> = [];
+    const calls = new ToolCalls({
+      sessionId: 'session_test',
+      cwd: () => import.meta.dirname,
+      shadowTerminals: false,
+      emit: (notification) => emitted.push(notification as never),
+    });
+    calls.started({
+      turnId: 1,
+      toolCallId: 'call_edit',
+      name: 'Edit',
+      args: { file_path: 'tool-calls.test.ts', old_string: 'a', new_string: 'b' },
+      display: { kind: 'diff', path: 'tool-calls.test.ts', before: 'a', after: 'b' },
+    } as never);
+    calls.result({
+      turnId: 1,
+      toolCallId: 'call_edit',
+      isError: false,
+      output: 'edited',
+    } as never);
+    const completed = emitted.at(-1)!;
+    expect(completed.update.status).toBe('completed');
+    expect(completed.update.content?.[0]).toEqual({
+      type: 'diff',
+      path: 'tool-calls.test.ts',
+      oldText: 'a',
+      newText: 'b',
+    });
   });
 });
 

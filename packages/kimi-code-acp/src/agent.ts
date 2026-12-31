@@ -47,6 +47,7 @@ import {
   type McpServer as AcpMcpServer,
   type SessionConfigOption,
   type SessionModeState,
+  type ToolCallContent,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type CreateElicitationRequest,
@@ -58,6 +59,9 @@ import {
 } from '@agentclientprotocol/sdk/unstable';
 import {
   createKimiHarness,
+  parseDaemonFileUrl,
+  parseImageDataUrl,
+  sameDir,
   type KimiHarness,
   type PromptPart,
   type Session as KimiSession,
@@ -74,6 +78,7 @@ import {
   type RenameRequest,
 } from './air-extension';
 import { randomUUID } from 'node:crypto';
+import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 
 import { LOGIN_METHOD_ID, terminalAuthMethod } from './auth';
@@ -120,16 +125,19 @@ import {
 } from './config-options';
 import { GOAL_METHOD, parseGoalRequest, type GoalRequest } from './goal-extension';
 import { log } from './log';
+import { liveModels, mergeModelEntries, sessionAdditionalDirs, startingThinking } from './models';
 import { listProviders } from './providers';
 import { McpBridge } from './mcp-bridge';
-import { buildPrompt } from './prompt';
+import { buildPrompt, unreadableAttachments } from './prompt';
 import { quotaPools } from './quota';
 import { QuotaChannel } from './quota-watch';
+import type { AcpImage } from './content';
 import {
   firstTypedPrompt,
   firstUserText,
   projectReplay,
   recordsFromContextHistory,
+  replayImageUrls,
   replayedTurnIndexByMessageId,
   replayedUserMessageIds,
   type ReplayRecord,
@@ -151,7 +159,7 @@ import {
 } from './steering';
 import { questionAnswersFromElicitation, questionFormRequest } from './questions';
 import { displayTitle, SessionBridge } from './session';
-import { acpToolCallId, toolKind } from './tool-calls';
+import { acpToolCallId, displayDiff, toolKind } from './tool-calls';
 import { ACP_AGENT_NAME, AGENT_NAME, KIMI_CODE_IDENTITY, VERSION } from './version';
 
 /** ACP protocol version this adapter speaks. Zed negotiates down from v2 on its own. */
@@ -181,6 +189,10 @@ interface SessionEntry {
   titleGeneration: number;
   /** Cancels the in-flight title request when the user renames the session. */
   titleAbort?: AbortController;
+  /** Warnings already reported to this client, so a refresh does not repeat them. */
+  readonly warnedConfigWarnings: Set<string>;
+  readonly warnedSessionWarnings: Set<string>;
+  readonly warnedMcpFailures: Set<string>;
 }
 
 /** The v2 client connection, shared with `v2.ts` (notify/request only). */
@@ -254,6 +266,10 @@ export interface AgentState {
   readonly v2PromptKeys: Map<string, Map<string, string>>;
   /** Sessions deleted on this connection; the engine index can lag a beat. */
   readonly deletedSessions: Set<string>;
+  /** Per-session lifecycle chain: load, resume, close and delete run in arrival order. */
+  readonly sessionOps: Map<string, Promise<unknown>>;
+  /** Harness subscriptions that must be dropped when the connection closes. */
+  readonly harnessDisposers: Array<() => void>;
 }
 
 export function createAgentState(): AgentState {
@@ -268,6 +284,8 @@ export function createAgentState(): AgentState {
     v2PromptKeys: new Map(),
     deletedSessions: new Set(),
     listSubscriptions: new Map(),
+    sessionOps: new Map(),
+    harnessDisposers: [],
   };
 }
 
@@ -469,8 +487,27 @@ async function readQuota(state: AgentState): Promise<QuotaPool[]> {
 }
 
 export async function harnessOf(state: AgentState): Promise<KimiHarness> {
-  state.harness ??= createKimiHarness({ identity: KIMI_CODE_IDENTITY });
+  // `clientKind: 'acp'` matches the official ACP server: the engine then
+  // keeps ACP-only defaults (prompt prediction off unless config enables it,
+  // ACP visibility for sessions/tools).
+  state.harness ??= createKimiHarness({ identity: KIMI_CODE_IDENTITY, clientKind: 'acp' });
+  if (state.harnessDisposers.length === 0) {
+    // A config.toml mistake (for example an unreadable [permission] block) is
+    // otherwise silent in an editor: surface the engine's own diagnostics as
+    // warnings when they appear or change.
+    state.harnessDisposers.push(
+      state.harness.onConfigDiagnosticsChanged(() => {
+        for (const entry of state.sessions.values()) void reportSessionWarnings(state, entry);
+      }),
+    );
+  }
   return state.harness;
+}
+
+/** The model entries the session offers: configured aliases enriched by the live catalog. */
+async function sessionModels(state: AgentState, session: KimiSession): Promise<ReturnType<typeof modelEntries>> {
+  const config = await (await harnessOf(state)).getConfig();
+  return mergeModelEntries(modelEntries(config), await liveModels(session));
 }
 
 /** The pickers every session response carries: config options and modes. */
@@ -479,9 +516,9 @@ async function surface(
   session: KimiSession,
 ): Promise<{ configOptions: SessionConfigOption[]; modes: SessionModeState }> {
   const status = await session.getStatus();
-  const config = await (await harnessOf(state)).getConfig();
+  const models = await sessionModels(state, session);
   return {
-    configOptions: buildConfigOptions(modelEntries(config), status),
+    configOptions: buildConfigOptions(models, status),
     modes: {
       currentModeId: modeOf(status) as SessionModeState['currentModeId'],
       availableModes: ACP_MODES.map((mode) => ({
@@ -560,6 +597,8 @@ export async function sessionSurface(
 }
 
 export async function newSession(state: AgentState, params: NewSessionRequest): Promise<NewSessionResponse> {
+  await assertWorkingDirectory(params.cwd);
+  await assertAdditionalDirectories(params.additionalDirectories);
   const harness = await harnessOf(state);
   const config = await harness.getConfig();
   const model = config.defaultModel;
@@ -594,7 +633,7 @@ export async function newSession(state: AgentState, params: NewSessionRequest): 
     holdForTaskResults: state.protocol !== 2,
   });
   void notifyListChange(state, session.id);
-  scheduleSurfaceUpdates(entry);
+  scheduleSurfaceUpdates(state, entry);
   return { sessionId: session.id, configOptions, modes };
 }
 
@@ -776,6 +815,9 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
     autoTitleEnabled: true,
     titleGeneration: 0,
     titleLock: Promise.resolve(),
+    warnedConfigWarnings: new Set(),
+    warnedSessionWarnings: new Set(),
+    warnedMcpFailures: new Set(),
   };
   entry = created;
   state.sessions.set(session.id, created);
@@ -790,13 +832,79 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
  * Commands and usage are sent after the response: a client that has not
  * registered the session id yet would drop them.
  */
-function scheduleSurfaceUpdates(entry: SessionEntry): void {
+function scheduleSurfaceUpdates(state: AgentState, entry: SessionEntry): void {
   setTimeout(() => {
     void (async () => {
       await entry.bridge.emitCommands(await availableCommands(entry.session));
       await entry.bridge.emitUsage();
+      await reportSessionWarnings(state, entry);
     })();
   }, 0);
+  // An MCP server that is still starting is not a failure yet; give it a
+  // moment before telling the editor its tools are missing.
+  setTimeout(() => {
+    void reportMcpWarnings(entry);
+  }, 1_000).unref?.();
+}
+
+/** Config-file and session warnings the engine reports (bad config, AGENTS.md, policy). */
+async function reportSessionWarnings(state: AgentState, entry: SessionEntry): Promise<void> {
+  const harness = state.harness;
+  if (harness === undefined || entry.session.isClosed) return;
+  try {
+    const diagnostics = await harness.getConfigDiagnostics();
+    for (const warning of diagnostics.warnings ?? []) {
+      if (entry.warnedConfigWarnings.has(warning)) continue;
+      entry.warnedConfigWarnings.add(warning);
+      await entry.bridge.notify('warning', 'Configuration', warning);
+    }
+  } catch (error) {
+    log.warn('acp: could not read configuration warnings', {
+      sessionId: entry.session.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  if (entry.session.isClosed) return;
+  try {
+    for (const warning of await entry.session.getSessionWarnings()) {
+      const key = `${warning.code}:${warning.message}`;
+      if (entry.warnedSessionWarnings.has(key)) continue;
+      entry.warnedSessionWarnings.add(key);
+      await entry.bridge.notify(
+        warning.severity === 'error' ? 'error' : warning.severity === 'info' ? 'info' : 'warning',
+        warning.code === 'managed-policy-fallback' ? 'Managed policy' : 'Session warning',
+        warning.message,
+      );
+    }
+  } catch (error) {
+    log.warn('acp: could not read session warnings', {
+      sessionId: entry.session.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** MCP servers that failed to start or stay disconnected are worth a warning. */
+async function reportMcpWarnings(entry: SessionEntry): Promise<void> {
+  if (entry.session.isClosed) return;
+  try {
+    const servers = await entry.session.listMcpServers();
+    const failed = servers.filter((server) => server.status === 'failed').map((server) => server.name);
+    const unseen = failed.filter((name) => !entry.warnedMcpFailures.has(name));
+    if (unseen.length === 0) return;
+    for (const name of unseen) entry.warnedMcpFailures.add(name);
+    const names = unseen.map((name) => `"${name}"`).join(', ');
+    const message =
+      unseen.length === 1
+        ? `MCP server ${names} is not connected, so its tools are not available right now. Send /mcp to see why.`
+        : `MCP servers ${names} are not connected, so their tools are not available right now. Send /mcp to see why.`;
+    await entry.bridge.notify('warning', 'MCP server not connected', message);
+  } catch (error) {
+    log.warn('acp: could not read the MCP server status', {
+      sessionId: entry.session.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /**
@@ -850,8 +958,29 @@ export function skillCommandName(name: string): string {
  * `session/load`: resume the engine session and replay its persisted history
  * as the same updates a live turn produces, before the response.
  */
-export async function loadSession(state: AgentState, params: LoadSessionRequest): Promise<LoadSessionResponse> {
+/** Serialize one session's lifecycle steps so a close and a reopen cannot interleave. */
+function inOrder<T>(state: AgentState, sessionId: string, step: () => Promise<T>): Promise<T> {
+  const previous = state.sessionOps.get(sessionId);
+  const answer = previous === undefined ? step() : previous.then(step, step);
+  const settled = answer.then(
+    () => undefined,
+    () => undefined,
+  );
+  state.sessionOps.set(sessionId, settled);
+  void settled.finally(() => {
+    if (state.sessionOps.get(sessionId) === settled) state.sessionOps.delete(sessionId);
+  });
+  return answer;
+}
+
+export function loadSession(state: AgentState, params: LoadSessionRequest): Promise<LoadSessionResponse> {
+  return inOrder(state, String(params.sessionId), () => loadSessionNow(state, params));
+}
+
+async function loadSessionNow(state: AgentState, params: LoadSessionRequest): Promise<LoadSessionResponse> {
   const harness = await harnessOf(state);
+  await assertSessionDirectory(harness, params.sessionId, params.cwd);
+  await assertAdditionalDirectories(params.additionalDirectories);
   const live = state.sessions.get(params.sessionId);
   let session: KimiSession;
   let records: ReplayRecord[];
@@ -911,7 +1040,11 @@ export async function loadSession(state: AgentState, params: LoadSessionRequest)
     const restored = firstUserText(records);
     if (restored !== undefined) entry.firstUserText = preprocessPrompt(restored);
   }
-  for (const notification of projectReplay(params.sessionId, records, { cwd: session.workDir })) {
+  const images = await replayImages(session, records);
+  for (const notification of projectReplay(params.sessionId, records, {
+    cwd: session.workDir,
+    ...(images.size === 0 ? {} : { images }),
+  })) {
     await entry.bridge.post(notification);
   }
   // Replayed user messages are rewindable too.
@@ -925,7 +1058,7 @@ export async function loadSession(state: AgentState, params: LoadSessionRequest)
   const title = displayTitle(session.summary);
   if (title !== undefined) await entry.bridge.publishSessionInfo(title);
   const { configOptions, modes } = await surface(state, session);
-  scheduleSurfaceUpdates(entry);
+  scheduleSurfaceUpdates(state, entry);
   await reportReplayDiagnostics(entry, records, { skippedReplay });
   log.info('acp: session loaded', {
     version: VERSION,
@@ -989,6 +1122,38 @@ async function replayOfLiveSession(
   return { records: [], skipped: false };
 }
 
+/** Resolve the images a replay carries (inline data URLs and session media refs). */
+async function replayImages(
+  session: KimiSession,
+  records: readonly ReplayRecord[],
+): Promise<ReadonlyMap<string, AcpImage>> {
+  const images = new Map<string, AcpImage>();
+  for (const url of replayImageUrls(records)) {
+    const inline = parseImageDataUrl(url);
+    if (inline !== null) {
+      images.set(url, { mimeType: inline.mimeType, data: inline.base64 });
+      continue;
+    }
+    const ref = parseDaemonFileUrl(url);
+    if (ref === undefined) continue;
+    try {
+      const attachment = await session.readAttachment(ref.fileId);
+      if (attachment !== undefined) {
+        images.set(url, {
+          mimeType: attachment.mimeType,
+          data: Buffer.from(attachment.data).toString('base64'),
+        });
+      }
+    } catch (error) {
+      log.warn('acp: could not read a replayed image', {
+        sessionId: session.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return images;
+}
+
 /** Replay a live session's in-memory context without reloading its journal. */
 async function contextReplay(entry: SessionEntry): Promise<ReplayRecord[]> {
   try {
@@ -1048,11 +1213,20 @@ async function reportReplayDiagnostics(
 }
 
 /** `session/resume`: bind the engine session without replaying history. */
-export async function resumeSession(
+export function resumeSession(
+  state: AgentState,
+  params: ResumeSessionRequest,
+): Promise<ResumeSessionResponse> {
+  return inOrder(state, String(params.sessionId), () => resumeSessionNow(state, params));
+}
+
+async function resumeSessionNow(
   state: AgentState,
   params: ResumeSessionRequest,
 ): Promise<ResumeSessionResponse> {
   const harness = await harnessOf(state);
+  await assertSessionDirectory(harness, params.sessionId, params.cwd);
+  await assertAdditionalDirectories(params.additionalDirectories);
   let session: Awaited<ReturnType<KimiHarness['resumeSession']>>;
   try {
     session = await harness.resumeSession({
@@ -1074,7 +1248,7 @@ export async function resumeSession(
   }
   keepExistingTitle(entry);
   const { configOptions, modes } = await surface(state, session);
-  scheduleSurfaceUpdates(entry);
+  scheduleSurfaceUpdates(state, entry);
   log.info('acp: session resumed', { sessionId: params.sessionId });
   return { configOptions, modes };
 }
@@ -1090,18 +1264,31 @@ export async function listSessions(state: AgentState, params: ListSessionsReques
     throw RequestError.invalidParams(undefined, `cwd must be absolute: ${params.cwd}`);
   }
   const harness = await harnessOf(state);
-  const sessions = await harness.listSessions({
-    ...(params.cwd === undefined || params.cwd === null ? {} : { workDir: params.cwd }),
-  });
+  const all = await harness.listSessions({});
+  const indexDirs = await sessionAdditionalDirs(harness);
+  const sessions =
+    params.cwd === undefined || params.cwd === null
+      ? all
+      : await summariesInDirectory(all, params.cwd);
   return {
     sessions: sessions
       .filter((summary) => !state.deletedSessions.has(summary.id))
       .map((summary) => {
         // A listed summary carries no `titleKind`: the placeholder is told by its text.
         const title = displayTitle(summary);
+        const additionalDirectories = [
+          ...new Set(
+            [
+              ...(summary.additionalDirs ?? []),
+              ...(summary.sessionAdditionalDirs ?? []),
+              ...(indexDirs.get(summary.id) ?? []),
+            ].map((dir) => resolve(dir)),
+          ),
+        ];
         return {
           sessionId: summary.id,
           cwd: resolve(summary.workDir),
+          ...(additionalDirectories.length === 0 ? {} : { additionalDirectories }),
           ...(title === undefined ? {} : { title }),
           updatedAt: new Date(summary.updatedAt).toISOString(),
         };
@@ -1109,7 +1296,81 @@ export async function listSessions(state: AgentState, params: ListSessionsReques
   };
 }
 
-export async function deleteSession(
+/**
+ * Sessions of a directory, following symbolic links: a folder opened through
+ * a link is the same project as its target, so its sessions stay listed.
+ */
+async function summariesInDirectory<T extends { readonly workDir: string }>(
+  items: readonly T[],
+  cwd: string,
+): Promise<readonly T[]> {
+  const target = await realpath(cwd).catch(() => undefined);
+  if (target === undefined) return items.filter((item) => sameDir(item.workDir, cwd));
+  const aliases = new Set<string>();
+  for (const dir of new Set(items.map((item) => item.workDir))) {
+    const resolved = await realpath(dir).catch(() => undefined);
+    if (resolved !== undefined && sameDir(resolved, target)) aliases.add(dir);
+  }
+  return items.filter((item) => sameDir(item.workDir, cwd) || aliases.has(item.workDir));
+}
+
+/** A session is bound to its own directory; loading it elsewhere would silently use the old one. */
+async function assertSessionDirectory(
+  harness: KimiHarness,
+  sessionId: string,
+  cwd: string,
+): Promise<void> {
+  const [summary] = await harness.listSessions({ sessionId, includeArchived: true });
+  if (summary === undefined) return;
+  if (sameDir(summary.workDir, cwd)) return;
+  const [sessionTarget, target] = await Promise.all([
+    realpath(summary.workDir).catch(() => undefined),
+    realpath(cwd).catch(() => undefined),
+  ]);
+  if (sessionTarget !== undefined && target !== undefined && sameDir(sessionTarget, target)) return;
+  throw RequestError.invalidParams(
+    { sessionId, cwd, sessionCwd: summary.workDir },
+    sessionTarget === undefined
+      ? `Session ${sessionId} belongs to ${summary.workDir}, which no longer exists. If that folder was moved or renamed, create a link at ${summary.workDir} that points to its new location and load the session again.`
+      : `Session ${sessionId} belongs to ${summary.workDir}, not ${cwd}. Load it with cwd set to ${summary.workDir}.`,
+  );
+}
+
+async function assertWorkingDirectory(cwd: string): Promise<void> {
+  if (!isAbsolute(cwd)) {
+    throw RequestError.invalidParams({ cwd }, `cwd must be an absolute path: ${cwd}`);
+  }
+  const directory = await stat(cwd).catch(() => undefined);
+  if (directory?.isDirectory() === true) return;
+  throw RequestError.invalidParams({ cwd }, `cwd is not an existing directory: ${cwd}`);
+}
+
+async function assertAdditionalDirectories(dirs: readonly string[] | undefined): Promise<void> {
+  for (const dir of dirs ?? []) {
+    if (!isAbsolute(dir)) {
+      throw RequestError.invalidParams(
+        { additionalDirectory: dir },
+        `additionalDirectories must be absolute paths: ${dir}`,
+      );
+    }
+    const isDirectory = await stat(dir).then((entry) => entry.isDirectory(), () => false);
+    if (!isDirectory) {
+      throw RequestError.invalidParams(
+        { additionalDirectory: dir },
+        `additionalDirectories must name existing directories: ${dir}`,
+      );
+    }
+  }
+}
+
+export function deleteSession(
+  state: AgentState,
+  params: DeleteSessionRequest,
+): Promise<DeleteSessionResponse> {
+  return inOrder(state, String(params.sessionId), () => deleteSessionNow(state, params));
+}
+
+async function deleteSessionNow(
   state: AgentState,
   params: DeleteSessionRequest,
 ): Promise<DeleteSessionResponse> {
@@ -1134,7 +1395,11 @@ export async function deleteSession(
   return {};
 }
 
-export async function closeSession(state: AgentState, params: CloseSessionRequest): Promise<CloseSessionResponse> {
+export function closeSession(state: AgentState, params: CloseSessionRequest): Promise<CloseSessionResponse> {
+  return inOrder(state, String(params.sessionId), () => closeSessionNow(state, params));
+}
+
+async function closeSessionNow(state: AgentState, params: CloseSessionRequest): Promise<CloseSessionResponse> {
   const entry = state.sessions.get(params.sessionId);
   if (entry !== undefined) {
     stopTitleGeneration(entry);
@@ -1161,6 +1426,7 @@ export async function closeSession(state: AgentState, params: CloseSessionReques
 
 /** `session/fork`: a new engine session seeded from this one's history. */
 export async function forkSession(state: AgentState, params: ForkSessionRequest): Promise<ForkSessionResponse> {
+  await assertAdditionalDirectories(params.additionalDirectories);
   // A cursor the session never issued, or one that names no turn boundary we
   // can fork at, is rejected (-32602); never fall back to a whole-session fork.
   const cursorId = params.cursorId ?? undefined;
@@ -1184,11 +1450,24 @@ export async function forkSession(state: AgentState, params: ForkSessionRequest)
     throw error;
   }
   await attachClientMcpServers(forked, params.mcpServers ?? []);
+  // The SDK's fork input has no additionalDirs field; open the editor's
+  // requested roots on the fork as session-scoped directories instead.
+  for (const dir of params.additionalDirectories ?? []) {
+    try {
+      await forked.addAdditionalDir(dir, { persist: false });
+    } catch (error) {
+      log.warn('acp: could not add an additional directory to the fork', {
+        sessionId: forked.id,
+        dir,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const entry = await registerSession(state, forked);
   // A fork starts with the parent's conversation; it is not a new blank
   // session, so its next prompt does not earn an automatic title.
   keepExistingTitle(entry);
-  scheduleSurfaceUpdates(entry);
+  scheduleSurfaceUpdates(state, entry);
   log.info('acp: session forked', { from: params.sessionId, to: forked.id });
   void notifyListChange(state, forked.id);
   return { sessionId: forked.id };
@@ -1226,7 +1505,10 @@ async function applyModeAndUpdate(
 
 async function applyMode(session: KimiSession, modeId: 'default' | 'plan' | 'auto' | 'yolo'): Promise<void> {
   const toggles = acpModeToToggles(modeId);
-  await session.setPlanMode(toggles.plan);
+  // Entering Plan when it is already on is an error in the engine; asking
+  // only when the mode differs keeps a repeated set_mode idempotent.
+  const status = await session.getStatus().catch(() => undefined);
+  if (status?.planMode !== toggles.plan) await session.setPlanMode(toggles.plan);
   await session.setPermission(toggles.permission);
 }
 
@@ -1290,7 +1572,19 @@ export async function setConfigOption(
   );
   try {
     if (configId === 'model') {
-      await applyConfigValue(() => entry.session.setModel(value));
+      const models = await sessionModels(state, entry.session);
+      const base = value.endsWith(',thinking') ? value.slice(0, -',thinking'.length) : value;
+      if (!models.some((model) => model.id === base)) {
+        throw RequestError.invalidParams({ configId, value }, `Unknown modelId: ${value}`);
+      }
+      const previous = (await entry.session.getStatus().catch(() => undefined))?.model;
+      await applyConfigValue(() => entry.session.setModel(base));
+      // A model picked mid-session starts at the level a new session on it
+      // would use instead of inheriting a level the new model may not support.
+      if (base !== previous && !value.endsWith(',thinking')) {
+        const starting = startingThinking(models, base);
+        if (starting !== undefined) await applyConfigValue(() => entry.session.setThinking(starting as never));
+      }
     } else if (configId === 'thinking') {
       await applyConfigValue(() => entry.session.setThinking(value as never));
     } else if (configId === 'mode') {
@@ -1641,12 +1935,31 @@ function wireApprovals(state: AgentState, bridge: SessionBridge, session: KimiSe
     const client = state.client;
     const v2 = state.v2Client;
     if (client === undefined && v2 === undefined) return { decision: 'cancelled' };
-    const toolCall = bridge.pendingCall(request.toolCallId) ?? {
-      toolCallId: `${request.turnId ?? 0}:${request.toolCallId ?? 'unknown'}`,
-      title: request.action,
-      kind: toolKind(request.toolName),
-      status: 'pending' as const,
-    };
+    const agentId = (request as { readonly agentId?: unknown }).agentId;
+    const ofMainAgent = typeof agentId !== 'string' || agentId === 'main';
+    const subagentName = ofMainAgent ? undefined : await subagentLabel(session, agentId);
+    const streamed = bridge.pendingCall(request.toolCallId);
+    const baseId = streamed?.toolCallId ?? `${request.turnId ?? 0}:${request.toolCallId ?? 'unknown'}`;
+    const toolCallId = subagentName === undefined ? baseId : `${agentId}:${baseId}`;
+    const content: ToolCallContent[] = [...(streamed?.content ?? approvalContent(request))];
+    if (subagentName !== undefined) {
+      content.push({ type: 'content', content: { type: 'text', text: `sub agent · ${subagentName}` } });
+    }
+    const toolCall =
+      streamed !== undefined
+        ? { ...streamed, toolCallId, ...(content.length === 0 ? {} : { content }) }
+        : {
+            toolCallId,
+            title: request.action,
+            kind: toolKind(request.toolName),
+            status: 'pending' as const,
+            ...(content.length === 0 ? {} : { content }),
+          };
+    // A subagent's tool card lives outside the parent's tool projection: close
+    // it when the child's call ends, or its approval would spin forever.
+    if (!ofMainAgent && typeof agentId === 'string' && request.turnId !== undefined && request.toolCallId !== undefined) {
+      followSubagentApproval(bridge, session, agentId, request.turnId, request.toolCallId, toolCallId);
+    }
     const options = [
       { optionId: 'approve_once', name: 'Approve once', kind: 'allow_once' as const },
       { optionId: 'approve_session', name: 'Approve for this session', kind: 'allow_always' as const },
@@ -1698,6 +2011,97 @@ function wireApprovals(state: AgentState, bridge: SessionBridge, session: KimiSe
     } finally {
       endUserInput();
       open.delete(controller);
+    }
+  });
+}
+
+/** The approval card's content for a call the adapter did not stream (a subagent call). */
+function approvalContent(request: {
+  readonly display?: {
+    readonly kind?: string;
+    readonly path?: string;
+    readonly before?: string;
+    readonly after?: string;
+    readonly content?: string;
+    readonly operation?: string;
+    readonly command?: string;
+    readonly cwd?: string;
+    readonly detail?: unknown;
+  };
+}): ToolCallContent[] {
+  const display = request.display;
+  if (display === undefined) return [];
+  const diff = displayDiff(display);
+  if (diff !== undefined) return [diff];
+  if (display.kind === 'command' && typeof display.command === 'string') {
+    const content: ToolCallContent[] = [{ type: 'content', content: { type: 'text', text: display.command } }];
+    if (display.cwd !== undefined) {
+      content.push({ type: 'content', content: { type: 'text', text: `Working directory\n${display.cwd}` } });
+    }
+    return content;
+  }
+  if (display.kind === 'file_io' && display.operation === 'write' && display.content !== undefined) {
+    return [{ type: 'content', content: { type: 'text', text: display.content } }];
+  }
+  if (display.kind === 'generic' && display.detail !== undefined) {
+    let text: string;
+    try {
+      text = JSON.stringify(display.detail, undefined, 2) ?? String(display.detail);
+    } catch {
+      text = String(display.detail);
+    }
+    return [{ type: 'content', content: { type: 'text', text } }];
+  }
+  return [];
+}
+
+/** The task description of the subagent asking for approval, or its agent id. */
+async function subagentLabel(session: KimiSession, agentId: string): Promise<string> {
+  try {
+    const tasks = await session.listBackgroundTasks({ activeOnly: true });
+    const task = tasks.find(
+      (candidate) =>
+        (candidate as { readonly kind?: unknown }).kind === 'agent' &&
+        (candidate as { readonly agentId?: unknown }).agentId === agentId,
+    );
+    const description = (task as { readonly description?: unknown } | undefined)?.description;
+    const trimmed = typeof description === 'string' ? description.replaceAll(/\s+/g, ' ').trim() : '';
+    return trimmed.length === 0 ? agentId : trimmed;
+  } catch {
+    return agentId;
+  }
+}
+
+/** Close a subagent's approval card when its call ends or its turn stops. */
+function followSubagentApproval(
+  bridge: SessionBridge,
+  session: KimiSession,
+  agentId: string,
+  turnId: number,
+  toolCallId: string,
+  cardId: string,
+): void {
+  let unsubscribe: () => void = () => undefined;
+  const finish = (status: 'completed' | 'failed'): void => {
+    unsubscribe();
+    void bridge.post({
+      sessionId: bridge.sessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId: cardId, status },
+    });
+  };
+  unsubscribe = session.onEvent((event) => {
+    const child = event as unknown as {
+      readonly type?: string;
+      readonly agentId?: string;
+      readonly turnId?: number;
+      readonly toolCallId?: string;
+      readonly isError?: boolean;
+    };
+    if (child.agentId !== agentId) return;
+    if (child.type === 'tool.result' && child.turnId === turnId && child.toolCallId === toolCallId) {
+      finish(child.isError === true ? 'failed' : 'completed');
+    } else if (child.type === 'turn.ended' && child.turnId === turnId) {
+      finish('failed');
     }
   });
 }
@@ -1793,6 +2197,14 @@ export async function prompt(
   if (signal.aborted) return { stopReason: 'cancelled' };
   const built = await buildPrompt(entry.session, params.prompt);
   if (built.parts.length === 0) throw RequestError.invalidParams(undefined, 'the prompt has no content');
+  const unreadable = unreadableAttachments(params.prompt);
+  if (unreadable.length > 0) {
+    await entry.bridge.notify(
+      'warning',
+      'Attachment left out',
+      `Kimi cannot read this kind of attachment, so it was left out of the message: ${unreadable.join(', ')}`,
+    );
+  }
   const runtime: CommandRuntime = {
     sessionId: entry.session.id,
     session: entry.session,
@@ -2164,6 +2576,13 @@ export async function closeMcpBridges(state: AgentState, sessionId: string): Pro
 }
 
 export async function close(state: AgentState): Promise<void> {
+  for (const dispose of state.harnessDisposers.splice(0)) {
+    try {
+      dispose();
+    } catch {
+      // A subscription already gone must not keep the connection from closing.
+    }
+  }
   for (const entry of state.sessions.values()) {
     stopTitleGeneration(entry);
     await entry.bridge.dispose();

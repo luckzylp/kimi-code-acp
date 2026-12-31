@@ -246,3 +246,91 @@ describe('recordsFromContextHistory', () => {
     expect(chunks(records)).toEqual(['first', 'second']);
   });
 });
+
+describe('a replayed tool call and its content', () => {
+  it('restores the card title, the edit diff and a failed status for an unanswered call', () => {
+    const records = [
+      {
+        type: 'message',
+        turnId: 1,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'editing' }],
+          toolCalls: [
+            {
+              id: 'call_edit',
+              name: 'Edit',
+              arguments: JSON.stringify({ file_path: HERE, old_string: 'a', new_string: 'b' }),
+            },
+          ],
+        },
+      },
+      { type: 'message', message: { role: 'tool', toolCallId: 'call_edit', content: [{ type: 'text', text: 'ok' }] } },
+      {
+        type: 'message',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'running' }],
+          toolCalls: [{ id: 'call_open', name: 'Bash', arguments: JSON.stringify({ command: 'sleep 5' }) }],
+        },
+      },
+    ];
+    const all = updates(records);
+    const editCard = all.find((update) => update['sessionUpdate'] === 'tool_call' && update['toolCallId'] === '1:call_edit');
+    expect(editCard?.['title']).toBe(`Editing ${HERE}`);
+    expect((editCard?.['content'] as Array<{ type: string }>)[0]?.type).toBe('diff');
+    const editResult = all.find(
+      (update) => update['sessionUpdate'] === 'tool_call_update' && update['toolCallId'] === '1:call_edit',
+    );
+    expect(editResult?.['status']).toBe('completed');
+    expect((editResult?.['content'] as Array<{ type: string }>)[0]?.type).toBe('diff');
+    const openCard = all.find((update) => update['sessionUpdate'] === 'tool_call' && update['toolCallId'] === '2:call_open');
+    expect(openCard?.['title']).toBe('Running: sleep 5');
+    const openUpdate = all.find(
+      (update) => update['sessionUpdate'] === 'tool_call_update' && update['toolCallId'] === '2:call_open',
+    );
+    expect(openUpdate?.['status']).toBe('failed');
+  });
+
+  it('keeps separate text pieces on their own lines and mentions as blocks', () => {
+    const records = [
+      userMessage({
+        content: [
+          { type: 'text', text: 'first line' },
+          { type: 'text', text: 'second line' },
+          { type: 'text', text: '<resource_link uri="file:///tmp/a.ts" name="a.ts" />' },
+        ],
+        origin: { kind: 'user' },
+      }),
+    ];
+    const chunks = updates(records).filter((update) => update['sessionUpdate'] === 'user_message_chunk');
+    expect(chunks.map((update) => (update['content'] as { text?: string }).text)).toEqual([
+      'first line',
+      '\nsecond line',
+      undefined,
+    ]);
+    expect(chunks[2]?.['content']).toEqual({ type: 'resource_link', uri: 'file:///tmp/a.ts', name: 'a.ts' });
+  });
+
+  it('shows a replayed image from the context images', () => {
+    const url = 'data:image/png;base64,AAAA';
+    const records = [
+      userMessage({
+        content: [
+          { type: 'text', text: 'look:' },
+          { type: 'image_url', imageUrl: { url } },
+        ],
+        origin: { kind: 'user' },
+      }),
+    ];
+    const notifications = projectReplay(SESSION, records, {
+      images: new Map([[url, { mimeType: 'image/png', data: 'AAAA' }]]),
+    });
+    const images = notifications
+      .map((notification) => notification.update as Record<string, unknown>)
+      .filter((update) => update['sessionUpdate'] === 'user_message_chunk')
+      .map((update) => update['content'])
+      .filter((content) => (content as { type?: string }).type === 'image');
+    expect(images).toEqual([{ type: 'image', mimeType: 'image/png', data: 'AAAA' }]);
+  });
+});

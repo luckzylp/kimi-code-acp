@@ -197,7 +197,7 @@ describe('model config option', () => {
       'deepseek',
     ]);
     expect(option.options[0]?.options).toEqual([
-      { value: 'crazyrouter/gpt-6-luna', name: 'crazyrouter/gpt-6-luna' },
+      { value: 'crazyrouter/gpt-6-luna', name: 'crazyrouter/gpt-6-luna (unavailable)' },
     ]);
   });
 

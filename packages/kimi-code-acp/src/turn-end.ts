@@ -54,10 +54,13 @@ export function answerForTurnEnd(
   reason: 'completed' | 'cancelled' | 'failed' | 'blocked',
   error: TurnEndError | undefined,
   cancelledByUser = false,
+  truncated = false,
 ): TurnAnswer {
   switch (reason) {
     case 'completed':
-      return { stopReason: 'end_turn' };
+      // The model's output limit cut the reply short: say so instead of
+      // reporting a reply that merely finished.
+      return { stopReason: truncated ? 'max_tokens' : 'end_turn' };
     case 'cancelled':
       return { stopReason: 'cancelled' };
     case 'blocked':

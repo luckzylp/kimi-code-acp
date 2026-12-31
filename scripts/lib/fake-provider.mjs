@@ -110,7 +110,7 @@ export async function startFakeProvider({ script, titleScript, text = 'Hello, wo
       send({ content: value.slice(0, half) });
       setTimeout(() => {
         send({ content: value.slice(half) });
-        send({}, 'stop');
+        send({}, entry.finishReason ?? 'stop');
         response.write('data: [DONE]\n\n');
         response.end();
       }, delayMs);

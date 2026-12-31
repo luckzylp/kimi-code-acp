@@ -129,8 +129,12 @@ async function boot(agent, { capabilities = zedCapabilities(), protocolVersion =
   return initialized;
 }
 
-async function newSession(agent, workDir) {
-  const created = await agent.request('session/new', { cwd: workDir, mcpServers: [] });
+async function newSession(agent, workDir, additionalDirectories) {
+  const created = await agent.request('session/new', {
+    cwd: workDir,
+    ...(additionalDirectories === undefined ? {} : { additionalDirectories }),
+    mcpServers: [],
+  });
   return created.sessionId;
 }
 
@@ -1130,6 +1134,54 @@ test('session/fork yields a working session and delete removes it', async () => 
   });
 });
 
+test('a session closed and reopened at once stays open with its history', async () => {
+  await withAgent(
+    { script: [{ kind: 'text', text: 'The password is BANANA.' }, { kind: 'text', text: 'again' }] },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'remember BANANA');
+      // Send the close and the reopen back to back, as an editor switching
+      // threads does: the reopen must not race the close into a blank thread.
+      const closing = agent.request('session/close', { sessionId }, 30_000);
+      const reopened = agent.request('session/load', { sessionId, cwd: workDir, mcpServers: [] }, 30_000);
+      await closing;
+      await reopened;
+      const replayed = updates(agent)
+        .filter((update) => update.sessionUpdate === 'user_message_chunk')
+        .map((update) => update.content?.text ?? '')
+        .join('\n');
+      if (!replayed.includes('remember BANANA')) throw new Error('the reopen lost the history');
+      const response = await prompt(agent, sessionId, 'what did I say?');
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+    },
+  );
+});
+
+test('a session closed and reopened at once stays open with its history', async () => {
+  await withAgent(
+    { script: [{ kind: 'text', text: 'The password is BANANA.' }, { kind: 'text', text: 'again' }] },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'remember BANANA');
+      // Send the close and the reopen back to back, as an editor switching
+      // threads does: the reopen must not race the close into a blank thread.
+      const closing = agent.request('session/close', { sessionId }, 30_000);
+      const reopened = agent.request('session/load', { sessionId, cwd: workDir, mcpServers: [] }, 30_000);
+      await closing;
+      await reopened;
+      const replayed = updates(agent)
+        .filter((update) => update.sessionUpdate === 'user_message_chunk')
+        .map((update) => update.content?.text ?? '')
+        .join('\n');
+      if (!replayed.includes('remember BANANA')) throw new Error('the reopen lost the history');
+      const response = await prompt(agent, sessionId, 'what did I say?');
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+    },
+  );
+});
+
 test('a prompt after session/close is rejected', async () => {
   await withAgent({ script: [] }, async ({ agent, workDir }) => {
     await boot(agent);
@@ -1470,6 +1522,47 @@ test('cancelling with an open permission dialog settles cancelled', async () => 
   );
 });
 
+test('an edit keeps its diff and a Read opens at its starting line', async () => {
+  const target = 'sample.txt';
+  await withAgent(
+    {
+      script: [
+        { kind: 'tool', id: 'call_read', name: 'Read', arguments: JSON.stringify({ path: target, line_offset: 2 }) },
+        {
+          kind: 'tool',
+          id: 'call_edit',
+          name: 'Edit',
+          arguments: JSON.stringify({ path: target, old_string: 'two', new_string: 'TWO' }),
+        },
+        { kind: 'text', text: 'done' },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      writeFileSync(join(workDir, target), 'one\ntwo\nthree\n');
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      const response = await prompt(agent, sessionId, 'edit the file', 120_000);
+      if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
+      const cards = updates(agent).filter(
+        (update) => update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update',
+      );
+      const readCard = cards.find(
+        (update) => update.sessionUpdate === 'tool_call' && update.toolCallId?.endsWith(':call_read'),
+      );
+      const location = readCard?.locations?.[0];
+      if (location?.line !== 2) throw new Error(`Read location line ${JSON.stringify(location)}`);
+      const editDone = cards.some(
+        (update) =>
+          update.sessionUpdate === 'tool_call_update' &&
+          update.toolCallId?.endsWith(':call_edit') &&
+          update.status === 'completed' &&
+          update.content?.some((entry) => entry.type === 'diff'),
+      );
+      if (!editDone) throw new Error('the completed edit lost its diff');
+    },
+  );
+});
+
 // --- questions -------------------------------------------------------------
 
 test('AskUserQuestion asks every question in one elicitation form', async () => {
@@ -1806,6 +1899,102 @@ test('set_config_option switches the model and rejects unknown ids', async () =>
       'an unknown model alias',
     );
   });
+});
+
+test('a reply cut off by the output limit answers max_tokens', async () => {
+  await withAgent(
+    { script: [{ kind: 'text', text: 'a partial answer', finishReason: 'length' }] },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      const response = await prompt(agent, sessionId, 'write a long answer');
+      if (response.stopReason !== 'max_tokens') {
+        throw new Error(`stopReason ${response.stopReason} instead of max_tokens`);
+      }
+    },
+  );
+});
+
+test('a model switch starts at the thinking level a new session on that model would use', async () => {
+  await withAgent(
+    {
+      script: [{ kind: 'text', text: 'ok' }],
+      setupHome: (homeDir) => {
+        const configPath = join(homeDir, 'config.toml');
+        const baseUrl = /baseUrl = "([^"]+)"/.exec(readFileSync(configPath, 'utf8'))?.[1];
+        appendFileSync(
+          configPath,
+          `\n[models.other]\nname = "other-model"\nprotocol = "openai"\nbaseUrl = "${baseUrl}"\napiKey = "test-token"\nmaxContextSize = 262144\nsupportEfforts = ["low", "medium", "high"]\n`,
+        );
+      },
+    },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      const sessionId = await newSession(agent, workDir);
+      const configured = await agent.request('session/set_config_option', {
+        sessionId,
+        configId: 'model',
+        value: 'other',
+      });
+      const thinking = (configured.configOptions ?? []).find((option) => option.id === 'thinking');
+      if (thinking?.currentValue !== 'medium') {
+        throw new Error(`model switch started thinking at ${JSON.stringify(thinking?.currentValue)}`);
+      }
+    },
+  );
+});
+
+test('session/list reports additional directories and load rejects another directory', async () => {
+  await withAgent({ script: [{ kind: 'text', text: 'ok' }] }, async ({ agent, workDir }) => {
+    await boot(agent);
+    const extra = mkdtempSync(join(tmpdir(), 'kimi-acp-extra-'));
+    try {
+      const sessionId = await newSession(agent, workDir, [extra]);
+      const listed = await agent.request('session/list', { cwd: workDir });
+      const row = listed.sessions.find((session) => session.sessionId === sessionId);
+      if (row === undefined) throw new Error('the session was not listed');
+      if (!Array.isArray(row.additionalDirectories) || !row.additionalDirectories.includes(extra)) {
+        throw new Error(`additionalDirectories missing: ${JSON.stringify(row.additionalDirectories)}`);
+      }
+      const other = mkdtempSync(join(tmpdir(), 'kimi-acp-other-'));
+      try {
+        await expectReject(
+          agent.request('session/load', { sessionId, cwd: other, mcpServers: [] }, 30_000),
+          'a load from another directory',
+        );
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(extra, { recursive: true, force: true });
+    }
+  });
+});
+
+test('configuration warnings reach the editor as notices', async () => {
+  await withAgent(
+    {
+      script: [],
+      setupHome: (homeDir) => {
+        appendFileSync(join(homeDir, 'config.toml'), '\n[permission]\nallow = "not-a-list"\n');
+      },
+    },
+    async ({ agent, workDir }) => {
+      await boot(agent);
+      await newSession(agent, workDir);
+      await waitFor(
+        () =>
+          updates(agent).some(
+            (update) =>
+              update.sessionUpdate === 'notice' &&
+              typeof update.title === 'string' &&
+              update.title.toLowerCase().includes('configuration'),
+          ),
+        'the configuration warning notice',
+        10_000,
+      );
+    },
+  );
 });
 
 test('set_mode switches plan mode and rejects unknown modes', async () => {
@@ -2762,6 +2951,17 @@ test('an invalid MCP server shape is rejected, a failing server is tolerated', a
     const response = await prompt(agent, created.sessionId, 'hello');
     if (response.stopReason !== 'end_turn') throw new Error(`stopReason ${response.stopReason}`);
     if (!lastText(agent).includes('still works')) throw new Error('the session did not answer');
+    await waitFor(
+      () =>
+        updates(agent).some(
+          (update) =>
+            update.sessionUpdate === 'notice' &&
+            typeof update.description === 'string' &&
+            update.description.includes('missing'),
+        ),
+      'the failed MCP server warning',
+      10_000,
+    );
   });
 });
 

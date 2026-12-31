@@ -77,6 +77,10 @@ describe('answerForTurnEnd', () => {
     expect(answerForTurnEnd('completed', undefined)).toEqual({ stopReason: 'end_turn' });
   });
 
+  it('answers a reply cut off by the output limit with max_tokens', () => {
+    expect(answerForTurnEnd('completed', undefined, false, true)).toEqual({ stopReason: 'max_tokens' });
+  });
+
   it('answers a cancelled turn with cancelled', () => {
     expect(answerForTurnEnd('cancelled', undefined)).toEqual({ stopReason: 'cancelled' });
   });
@@ -154,6 +158,17 @@ describe('a failed turn answers its prompt', () => {
     emit(turnEnded('failed', { code: 'loop.aborted', message: 'aborted' }));
     await sleep(10);
     expect(state.reason).toBe('cancelled');
+    expect(state.error).toBeUndefined();
+  });
+
+  it('reports a truncated step as max_tokens at turn end', async () => {
+    const { bridge, emit } = bridgeWith();
+    const state = observe(bridge.prompt('do it') as Promise<string>);
+    emit({ type: 'turn.started', agentId: 'main', turnId: 1, origin: { kind: 'user' } });
+    emit({ type: 'turn.step.completed', agentId: 'main', turnId: 1, step: 0, finishReason: 'truncated' });
+    emit(turnEnded('completed'));
+    await sleep(10);
+    expect(state.reason).toBe('max_tokens');
     expect(state.error).toBeUndefined();
   });
 

@@ -12,6 +12,7 @@
  */
 import { connect } from 'node:net';
 import { Readable, Writable } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
 
 import { agentProtocolRouter, ndJsonStream as ndJsonStreamV2 } from '@agentclientprotocol/sdk/experimental/v2';
 
@@ -74,9 +75,11 @@ async function main(): Promise<void> {
     .withV1(app as never)
     .withV2(v2App as never);
   const connection = router.connect(
-    ndJsonStreamV2(
-      Writable.toWeb(process.stdout) as WritableStream<Uint8Array>,
-      Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
+    inArrivalOrder(
+      ndJsonStreamV2(
+        Writable.toWeb(process.stdout) as WritableStream<Uint8Array>,
+        Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
+      ),
     ),
   );
 
@@ -105,6 +108,27 @@ async function main(): Promise<void> {
       void shutdown(signal);
     });
   }
+}
+
+/**
+ * Handle what an editor sends in the order it was sent: yielding a tick between
+ * frames lets a prompt start before the cancel right behind it runs, and a
+ * close finish before the reopen that follows.
+ */
+function inArrivalOrder<T extends { readonly readable: ReadableStream<unknown>; readonly writable: WritableStream<unknown> }>(
+  stream: T,
+): { readonly readable: T['readable']; readonly writable: T['writable'] } {
+  type Message = T['readable'] extends ReadableStream<infer M> ? M : never;
+  const oneAtATime = new TransformStream<Message, Message>({
+    async transform(message, controller) {
+      controller.enqueue(message);
+      await setImmediate();
+    },
+  });
+  return {
+    readable: stream.readable.pipeThrough(oneAtATime) as unknown as T['readable'],
+    writable: stream.writable,
+  };
 }
 
 void main().catch((error: unknown) => {

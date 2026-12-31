@@ -25,6 +25,7 @@ import type {
   StopReason,
   ToolCallUpdate,
 } from '@agentclientprotocol/sdk/unstable';
+import { parseDaemonFileUrl, parseImageDataUrl } from '@moonshot-ai/kimi-code-sdk';
 import type { Event, PromptPart, Session as KimiSession } from '@moonshot-ai/kimi-code-sdk';
 
 import {
@@ -57,6 +58,7 @@ import {
   sessionRewound,
   type CursorEntity,
 } from './rewind';
+import type { AcpImage } from './content';
 import { acpToolCallId, TASK_OUTPUT_WINDOW_CHARS, ToolCalls } from './tool-calls';
 import { answerForTurnEnd, type TurnAnswer, type TurnEndError } from './turn-end';
 import { planIdleStatus, planPromptEnd, planTurnEnd, turnOwnsRun } from './turn-ledger';
@@ -273,6 +275,8 @@ export class SessionBridge {
   private readonly queuedRuns: Run[] = [];
   /** The last turn id the engine reported, for `predictNextPrompt`. */
   private lastTurnId: number | undefined;
+  /** The latest step hit the model's output limit (`finishReason: 'truncated'`). */
+  private turnTruncated = false;
   /** User message ids in order, for cursor announcements and rewind. */
   private readonly userMessageIds: string[] = [];
   /** The last entity the client holds, for anchoring live cursors. */
@@ -377,6 +381,7 @@ export class SessionBridge {
       emit: (notification) => {
         void this.outbox.push(notification);
       },
+      readImage: (url) => readSessionImage(options.session, url),
     });
     this.unsubscribe = options.session.onEvent((event) => {
       this.handleEvent(event);
@@ -1213,6 +1218,7 @@ export class SessionBridge {
           | undefined;
         this.taskEndedSinceTurn = false;
         this.turnAssistantText = '';
+        this.turnTruncated = false;
         // A turn that started after a task ended owns the next stretch of work;
         // the grace timer must not settle the run behind its back.
         this.cancelDeferredTimer();
@@ -1334,6 +1340,10 @@ export class SessionBridge {
       }
       case 'turn.step.completed': {
         // A model step just grew the context; refresh at most every 250 ms.
+        // Its finish reason is how a reply cut short by the output limit is
+        // told from one the model chose to finish.
+        const finishReason = (event as { readonly finishReason?: unknown }).finishReason;
+        if (typeof finishReason === 'string') this.turnTruncated = finishReason === 'truncated';
         this.scheduleUsage();
         return;
       }
@@ -1357,6 +1367,9 @@ export class SessionBridge {
         // over. ACP can only append to a message, so what a client already
         // has cannot be taken back; what is still buffered is dropped, so the
         // retried answer does not continue a fragment of the abandoned one.
+        // A tool call whose arguments were still being streamed was cut off
+        // mid-write: fail its card instead of leaving it running forever.
+        this.toolCalls.settleTurn(event.turnId, 'failed');
         this.assistant.reset();
         this.thought.reset();
         return;
@@ -1377,10 +1390,13 @@ export class SessionBridge {
         void this.emitUsage({ force: true });
         this.messageId = undefined;
         const run = this.run;
+        const truncated = event.reason === 'completed' && this.turnTruncated;
+        this.turnTruncated = false;
         const answer = answerForTurnEnd(
           event.reason,
           event.error as TurnEndError | undefined,
           run?.cancelRequested === true || run?.cancelled === true,
+          truncated,
         );
         // Turn ownership is one decision (src/turn-ledger.ts): the bridge
         // supplies the facts and applies the plan, so four holds no longer
@@ -1715,6 +1731,18 @@ export class SessionBridge {
       }
       case 'warning': {
         void this.notify('warning', `[kimi-code] ${event.message}`);
+        return;
+      }
+      case 'hook.result': {
+        const hook = event as unknown as {
+          readonly hookEvent?: string;
+          readonly content?: string;
+          readonly blocked?: boolean;
+          readonly failed?: boolean;
+        };
+        if (hook.blocked !== true && hook.failed !== true) return;
+        const title = `${hook.hookEvent ?? 'Hook'} hook ${hook.blocked === true ? 'blocked' : 'failed'}`;
+        void this.notify('warning', title, hook.content ?? '');
         return;
       }
       case 'session.meta.updated': {
@@ -2233,4 +2261,23 @@ function isUndoAnchor(
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Resolve a media URL from the session's media store (or an inline data URL) for a card image block. */
+async function readSessionImage(session: KimiSession, url: string): Promise<AcpImage | undefined> {
+  const inline = parseImageDataUrl(url);
+  if (inline !== null) return { mimeType: inline.mimeType, data: inline.base64 };
+  const ref = parseDaemonFileUrl(url);
+  if (ref === undefined) return undefined;
+  try {
+    const attachment = await session.readAttachment(ref.fileId);
+    if (attachment === undefined) return undefined;
+    return { mimeType: attachment.mimeType, data: Buffer.from(attachment.data).toString('base64') };
+  } catch (error) {
+    log.warn('acp: could not read an image attachment', {
+      sessionId: session.id,
+      error: describe(error),
+    });
+    return undefined;
+  }
 }

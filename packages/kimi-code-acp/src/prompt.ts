@@ -21,6 +21,17 @@ import { log } from './log';
 /** Characters of a linked text file inlined into the prompt. */
 const MAX_RESOURCE_CHARS = 128 * 1024;
 
+/** Blocks the engine cannot read (audio, blob resources), named for the user. */
+export function unreadableAttachments(blocks: readonly ContentBlock[]): string[] {
+  return blocks.flatMap((block) => {
+    if (block.type === 'audio') return [`audio (${block.mimeType})`];
+    if (block.type !== 'resource' || 'text' in block.resource) return [];
+    const { uri, mimeType } = block.resource;
+    const name = uri.replace(/[?#].*$/s, '').replace(/\/+$/, '').split('/').at(-1) || uri;
+    return [mimeType ? `${name} (${mimeType})` : name];
+  });
+}
+
 export interface BuiltPrompt {
   /** The text half, used for slash-command detection and the prompt itself. */
   readonly text: string;

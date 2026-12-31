@@ -23,11 +23,13 @@
  * The record shape is structural on purpose: the SDK's replay type is generated
  * from the engine and this projection only reads the message fields.
  */
-import type { SessionNotification } from '@agentclientprotocol/sdk/unstable';
+import type { ContentBlock, SessionNotification, ToolCallContent } from '@agentclientprotocol/sdk/unstable';
+import { matchSingleMentionTag } from '@moonshot-ai/agent-core-v2';
 
 import { goalCard, notice, planNotification, type GoalSnapshotLike, type TodoLike } from './activity';
+import type { AcpImage } from './content';
 import { describeEngineTurn, isAutonomousOrigin } from './engine-turn';
-import { resultContent, toolCallLocations, toolKind, type DisplayPathLike } from './tool-calls';
+import { displayDiff, resultContent, toolCallLocations, toolKind, type DisplayPathLike } from './tool-calls';
 
 /** One content part, as much as this projection reads. */
 interface ReplayPart {
@@ -37,6 +39,7 @@ interface ReplayPart {
   readonly hidden?: boolean;
   /** `source` marks a part the product added to a prompt (a skill, a hook). */
   readonly meta?: { readonly source?: string };
+  readonly imageUrl?: { readonly url: string };
 }
 
 interface ReplayToolCall {
@@ -74,6 +77,23 @@ export interface ReplayRecord {
 export interface ReplayContext {
   /** The session's own directory: a relative tool path resolves against it. */
   readonly cwd?: string;
+  /** Inline images for the media URLs the conversation carries, by URL. */
+  readonly images?: ReadonlyMap<string, AcpImage>;
+}
+
+/** Media URLs a replay should try to show inline (user attachments and tool images). */
+export function replayImageUrls(records: readonly ReplayRecord[]): string[] {
+  const urls = new Set<string>();
+  for (const record of records) {
+    if (record.type !== 'message' || record.message === undefined) continue;
+    const message = record.message;
+    if (message.role !== 'user' && message.role !== 'tool') continue;
+    for (const part of message.content) {
+      const url = part.imageUrl?.url;
+      if (typeof url === 'string' && url.length > 0) urls.add(url);
+    }
+  }
+  return [...urls];
 }
 
 /** The engine user-turn index of each replayed user message, by its id. */
@@ -169,7 +189,14 @@ export function projectReplay(
 ): SessionNotification[] {
   const out: SessionNotification[] = [];
   let turnId = 0;
-  const toolCallTurns = new Map<string, number>();
+  const calls = new Map<string, ReplayedCall>();
+  const answered = new Set(
+    records.flatMap((record) =>
+      record.type === 'message' && record.message?.role === 'tool' && record.message.toolCallId !== undefined
+        ? [record.message.toolCallId]
+        : [],
+    ),
+  );
 
   for (const record of records) {
     if (record.type === 'goal_updated') {
@@ -189,8 +216,9 @@ export function projectReplay(
     const message = record.message;
     if (message === undefined) continue;
     if (message.role === 'user') {
-      const texts = userTexts(message);
-      for (const text of texts) out.push(userChunk(sessionId, text, message.id));
+      for (const block of userContent(message, context.images)) {
+        out.push(userChunk(sessionId, block, message.id));
+      }
       continue;
     }
     if (message.role === 'assistant') {
@@ -200,7 +228,6 @@ export function projectReplay(
         if (update !== null) out.push(update);
       }
       for (const toolCall of message.toolCalls ?? []) {
-        toolCallTurns.set(toolCall.id, turnId);
         if (toolCall.name === 'TodoList') {
           // The todo list is the session's plan, not a card: restore it as one.
           const todos = todoItemsOf(toolCall.arguments);
@@ -208,16 +235,38 @@ export function projectReplay(
           if (plan !== null) out.push(plan);
           continue;
         }
-        out.push(
-          toolCallCard(sessionId, turnId, toolCall, message.toolCallDisplays?.[toolCall.id], context.cwd),
-        );
+        const args = parseArguments(toolCall.arguments);
+        const display = message.toolCallDisplays?.[toolCall.id] ?? editDisplay(toolCall.name, args, context.cwd);
+        const title = replayedToolTitle(toolCall.name, args, context.cwd) ?? toolCall.name;
+        const call: ReplayedCall = {
+          toolCallId: `${turnId}:${toolCall.id}`,
+          turnId,
+          display,
+          title,
+        };
+        calls.set(toolCall.id, call);
+        out.push(toolCallCard(sessionId, call, toolCall, args, context.cwd));
+        // A call with no stored result never finished. Leaving its card open
+        // would keep the editor showing work in progress forever after a
+        // reopen; a failed card is the honest state of a cut-off call.
+        if (!answered.has(toolCall.id)) {
+          out.push({
+            sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: call.toolCallId,
+              title,
+              status: 'failed',
+            },
+          });
+        }
       }
       continue;
     }
     if (message.role === 'tool') {
-      const turn = message.toolCallId === undefined ? undefined : toolCallTurns.get(message.toolCallId);
-      if (turn === undefined || message.toolCallId === undefined) continue;
-      out.push(toolResultUpdate(sessionId, turn, message.toolCallId, message));
+      const call = message.toolCallId === undefined ? undefined : calls.get(message.toolCallId);
+      if (call === undefined) continue;
+      out.push(toolResultUpdate(sessionId, call, message, context.images));
     }
   }
   return out;
@@ -236,30 +285,32 @@ function tagged(text: string, tag: string): string | undefined {
  * stored shapes are not speech: a shell command run in the TUI (an input line
  * and an output line), a slash skill or plugin command (whose prompt is the
  * rendered skill body), and reminders (`injection`), which were never typed.
+ * A message that mentioned a file or attached an image keeps those blocks, so
+ * a reopened thread shows them the way the live turn did.
  */
-function userTexts(message: ReplayMessage): string[] {
+function userContent(message: ReplayMessage, images?: ReadonlyMap<string, AcpImage>): ContentBlock[] {
   const origin = (message.origin ?? undefined) as Record<string, unknown> | undefined;
   const kind = typeof origin?.['kind'] === 'string' ? (origin['kind'] as string) : undefined;
-  if (origin === undefined) return speechOf(message);
+  if (origin === undefined) return speechBlocks(message, images);
   if (kind === 'shell_command') {
-    return shellCommandTexts(message.content, origin['phase'] === 'output');
+    return shellCommandTexts(message.content, origin['phase'] === 'output').map(textBlock);
   }
   if (kind === 'skill_activation') {
     if (origin['trigger'] !== 'user-slash') return [];
     const name = typeof origin['skillName'] === 'string' ? origin['skillName'] : undefined;
-    if (name === undefined) return speechOf(message);
+    if (name === undefined) return speechBlocks(message, images);
     // The command menu advertises a skill as `$name`; replay it that way.
-    return [slashText(`$${name}`, origin['skillArgs'], message.content)];
+    return [textBlock(slashText(`$${name}`, origin['skillArgs'], message.content))];
   }
   if (kind === 'plugin_command') {
     const pluginId = typeof origin['pluginId'] === 'string' ? origin['pluginId'] : undefined;
     const commandName = typeof origin['commandName'] === 'string' ? origin['commandName'] : undefined;
-    if (pluginId === undefined || commandName === undefined) return speechOf(message);
-    return [slashText(`/${pluginId}:${commandName}`, origin['commandArgs'], message.content)];
+    if (pluginId === undefined || commandName === undefined) return speechBlocks(message, images);
+    return [textBlock(slashText(`/${pluginId}:${commandName}`, origin['commandArgs'], message.content))];
   }
   if (isAutonomousOrigin(message.origin) || kind === 'system_trigger') {
     const note = describeEngineTurn(message.origin, textOf(message.content));
-    return note === undefined ? [] : [note];
+    return note === undefined ? [] : [textBlock(note)];
   }
   // The rest of the product's own context: a reminder folded into a turn, a
   // compaction summary, a hook result, a retried prompt. None was typed, and
@@ -267,19 +318,56 @@ function userTexts(message: ReplayMessage): string[] {
   if (kind === 'injection' || kind === 'compaction_summary' || kind === 'hook_result' || kind === 'retry') {
     return [];
   }
-  return speechOf(message);
+  return speechBlocks(message, images);
 }
 
-/** The text the user typed: product parts and folded-in reminders removed. */
-function speechOf(message: ReplayMessage): string[] {
-  const parts = message.content.filter(
-    (part) =>
-      part.type === 'text' &&
-      part.meta?.['source'] !== SKILL_ACTIVATION_PART_SOURCE &&
-      part.meta?.['source'] !== USER_PROMPT_SUBMIT_HOOK_SOURCE,
-  );
-  const speech = stripInjectedMarkers(textOf(parts) ?? '').trim();
-  return speech.length === 0 ? [] : [speech];
+function textBlock(text: string): ContentBlock {
+  return { type: 'text', text };
+}
+
+/** Two separate text parts with no whitespace between them read as one line otherwise. */
+function startsNewLine(before: string | undefined, text: string): boolean {
+  if (before === undefined || /\s$/.test(before) || /^\s/.test(text)) return false;
+  return !FILE_REFERENCE.test(before) && !FILE_REFERENCE.test(text);
+}
+
+const FILE_REFERENCE = /^(?:\/|[A-Za-z]:\/)[^\r\n]*$/;
+
+/** The blocks the user typed: product parts and folded-in reminders removed. */
+function speechBlocks(message: ReplayMessage, images?: ReadonlyMap<string, AcpImage>): ContentBlock[] {
+  const blocks: ContentBlock[] = [];
+  let before: string | undefined;
+  for (const part of message.content) {
+    if (part.type === 'text') {
+      if (part.meta?.['source'] === SKILL_ACTIVATION_PART_SOURCE || part.meta?.['source'] === USER_PROMPT_SUBMIT_HOOK_SOURCE) {
+        continue;
+      }
+      const speech = stripInjectedMarkers(part.text ?? '').trim();
+      if (speech.length === 0) continue;
+      const mention = matchSingleMentionTag(speech);
+      if (mention !== undefined) {
+        blocks.push(
+          mention.text !== undefined
+            ? { type: 'resource', resource: { uri: mention.uri, text: mention.text } }
+            : { type: 'resource_link', uri: mention.uri, name: mention.name ?? mention.uri },
+        );
+        before = undefined;
+        continue;
+      }
+      const text = startsNewLine(before, speech) ? `\n${speech}` : speech;
+      blocks.push(textBlock(text));
+      before = text;
+      continue;
+    }
+    if (part.type === 'image_url' && part.imageUrl !== undefined) {
+      const image = images?.get(part.imageUrl.url);
+      if (image !== undefined) {
+        blocks.push({ type: 'image', mimeType: image.mimeType, data: image.data });
+      }
+      before = undefined;
+    }
+  }
+  return blocks;
 }
 
 /** The command line of a TUI shell command, or its output as a fenced block. */
@@ -339,13 +427,13 @@ function textOf(content: readonly ReplayPart[]): string | undefined {
   return text.length === 0 ? undefined : text;
 }
 
-function userChunk(sessionId: string, text: string, messageId?: string): SessionNotification {
+function userChunk(sessionId: string, content: ContentBlock, messageId?: string): SessionNotification {
   return {
     sessionId,
     update: {
       sessionUpdate: 'user_message_chunk',
       ...(messageId === undefined ? {} : { messageId }),
-      content: { type: 'text', text },
+      content,
     },
   };
 }
@@ -368,7 +456,8 @@ interface PromptMessage {
 export function firstTypedPrompt(messages: readonly PromptMessage[]): string | undefined {
   for (const message of messages) {
     if (message.role !== 'user' || isAutonomousOrigin(message.origin)) continue;
-    const [first] = userTexts(message as ReplayMessage);
+    const [first] = userContent(message as ReplayMessage)
+      .flatMap((block) => (block.type === 'text' ? [block.text] : []));
     const text = first?.trim() ?? '';
     if (text.length > 0) return text;
   }
@@ -414,6 +503,79 @@ function assistantPart(sessionId: string, part: ReplayPart): SessionNotification
   return null;
 }
 
+interface ReplayedCall {
+  readonly toolCallId: string;
+  readonly turnId: number;
+  readonly display: DisplayPathLike;
+  readonly title: string;
+}
+
+/** What a tool call looked like live, for a card that only has its name and arguments. */
+function replayedToolTitle(name: string, args: unknown, cwd: string | undefined): string | undefined {
+  if (typeof args !== 'object' || args === null) return undefined;
+  const text = (key: string): string | undefined => {
+    const value = (args as Record<string, unknown>)[key];
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+  };
+  const path = (): string | undefined => text('path') ?? text('file_path');
+  const titled = (prefix: string, value: string | undefined, max = Infinity): string | undefined =>
+    value === undefined ? undefined : `${prefix}${value.length > max ? `${value.slice(0, max)}…` : value}`;
+  const background = (args as Record<string, unknown>)['run_in_background'] === true;
+  switch (name) {
+    case 'Bash':
+      return titled(background ? 'Starting background: ' : 'Running: ', text('command'), 50);
+    case 'Read':
+      return titled('Reading ', path());
+    case 'ReadMediaFile':
+      return titled('Reading media: ', text('path'));
+    case 'Write':
+      return titled('Writing ', path());
+    case 'Edit':
+      return titled('Editing ', path());
+    case 'Glob':
+      return titled('Searching ', text('pattern'));
+    case 'Grep':
+      return titled('Searching for ', text('pattern') && `'${text('pattern')}' in ${path() ?? cwd ?? '.'}`);
+    case 'Agent':
+      return titled(
+        `Launching ${background ? 'background ' : ''}${text('resume') === undefined ? (text('subagent_type') ?? 'coder') : 'subagent'} agent: `,
+        text('description'),
+      );
+    case 'AgentSwarm':
+      return titled('Launching agent swarm: ', text('description'));
+    case 'FetchURL':
+      return titled('Fetching: ', text('url'), 50);
+    case 'WebSearch':
+      return titled('Searching: ', text('query'), 40);
+    case 'Skill':
+      return titled('Invoke skill ', text('skill'));
+    case 'TodoList': {
+      const { todos } = args as Record<string, unknown>;
+      if (!Array.isArray(todos)) return 'Reading todo list';
+      return todos.length === 0 ? 'Clearing todo list' : 'Updating todo list';
+    }
+    case 'ExitPlanMode':
+      return 'Presenting plan and exiting plan mode';
+    case 'AskUserQuestion':
+      return (args as Record<string, unknown>)['background'] === true ? undefined : 'Asking user questions';
+    case 'TaskList':
+      return 'Listing background tasks';
+    case 'TaskStop':
+      return titled('Stopping task ', text('task_id'));
+    default:
+      return undefined;
+  }
+}
+
+/** An Edit call's arguments carry the old and new text; restore its diff on replay. */
+function editDisplay(name: string, args: unknown, cwd: string | undefined): DisplayPathLike {
+  if (name !== 'Edit' || typeof args !== 'object' || args === null) return undefined;
+  const { old_string: before, new_string: after } = args as Record<string, unknown>;
+  const path = toolCallLocations(args, undefined, cwd, name)?.[0]?.path;
+  if (path === undefined || typeof before !== 'string' || typeof after !== 'string') return undefined;
+  return { kind: 'file_io', operation: 'edit', path, before, after };
+}
+
 /**
  * A replayed tool card, with the location the editor can open (#5510): the
  * card is part of the history the user scrolls back to, and a path they can
@@ -421,22 +583,33 @@ function assistantPart(sessionId: string, part: ReplayPart): SessionNotification
  */
 function toolCallCard(
   sessionId: string,
-  turnId: number,
+  call: ReplayedCall,
   toolCall: ReplayToolCall,
-  display: DisplayPathLike,
+  args: unknown,
   cwd: string | undefined,
 ): SessionNotification {
-  const args = parseArguments(toolCall.arguments);
-  const locations = toolCallLocations(args, display, cwd);
+  const locations = toolCallLocations(args, call.display, cwd, toolCall.name);
+  const diff = displayDiff(call.display);
+  const argsText =
+    typeof args === 'string'
+      ? args
+      : args === undefined
+        ? (toolCall.arguments ?? '{}')
+        : JSON.stringify(args);
+  const content: ToolCallContent[] =
+    diff === undefined
+      ? [{ type: 'content', content: { type: 'text', text: argsText } }]
+      : [diff, { type: 'content', content: { type: 'text', text: argsText } }];
   return {
     sessionId,
     update: {
       sessionUpdate: 'tool_call',
-      toolCallId: `${turnId}:${toolCall.id}`,
-      title: toolCall.name,
+      toolCallId: call.toolCallId,
+      title: call.title,
       kind: toolKind(toolCall.name),
-      status: 'pending',
+      status: 'in_progress',
       rawInput: args,
+      content,
       ...(locations === undefined ? {} : { locations }),
     },
   };
@@ -444,17 +617,20 @@ function toolCallCard(
 
 function toolResultUpdate(
   sessionId: string,
-  turnId: number,
-  toolCallId: string,
+  call: ReplayedCall,
   message: ReplayMessage,
+  images?: ReadonlyMap<string, AcpImage>,
 ): SessionNotification {
+  const diff = displayDiff(call.display);
+  const content = resultContent(message.content, images === undefined ? {} : { images });
   return {
     sessionId,
     update: {
       sessionUpdate: 'tool_call_update',
-      toolCallId: `${turnId}:${toolCallId}`,
+      toolCallId: call.toolCallId,
+      title: call.title,
       status: message.isError === true ? 'failed' : 'completed',
-      content: resultContent(textOf(message.content) ?? ''),
+      content: diff === undefined || message.isError === true ? content : [diff, ...content],
     },
   };
 }

@@ -15,7 +15,7 @@ import type { SessionStatus } from '@moonshot-ai/kimi-code-sdk';
 
 export const ACP_MODES = [
   { id: 'default', name: 'Default', description: 'Manual approvals; tools execute normally.' },
-  { id: 'plan', name: 'Plan', description: 'Read-only planning; no tool execution.' },
+  { id: 'plan', name: 'Plan', description: 'Write a plan first and carry it out after you approve it. Commands and MCP tools can still run while planning.' },
   { id: 'auto', name: 'Auto', description: 'Auto-approve safe operations.' },
   { id: 'yolo', name: 'YOLO', description: 'Auto-approve everything.' },
 ] as const satisfies readonly SessionMode[];
@@ -56,6 +56,8 @@ export interface ModelEntry {
   readonly model?: string;
   readonly supportEfforts?: readonly string[];
   readonly alwaysThinking?: boolean;
+  /** The effort a new session on this model starts at (`defaultEffort` in config.toml). */
+  readonly defaultEffort?: string;
 }
 
 /** The managed Kimi Code provider; the TUI calls it by the product name. */
@@ -125,7 +127,7 @@ export function buildConfigOptions(
       : [
           {
             id: current,
-            name: current,
+            name: `${current} (unavailable)`,
             ...(aliasProvider === undefined ? {} : { provider: aliasProvider }),
             ...(aliasModel === undefined || aliasModel.length === 0 ? {} : { model: aliasModel }),
           },
@@ -195,6 +197,7 @@ export function modelEntries(config: unknown): ModelEntry[] {
     const capabilities = Array.isArray(record['capabilities'])
       ? record['capabilities'].filter((item): item is string => typeof item === 'string')
       : [];
+    const defaultEffort = string('defaultEffort') ?? string('default_effort');
     return {
       id: alias,
       name,
@@ -202,6 +205,7 @@ export function modelEntries(config: unknown): ModelEntry[] {
       ...(model === undefined ? {} : { model }),
       ...(efforts === undefined ? {} : { supportEfforts: efforts }),
       alwaysThinking: capabilities.includes('always_thinking'),
+      ...(defaultEffort === undefined ? {} : { defaultEffort }),
     };
   });
 }

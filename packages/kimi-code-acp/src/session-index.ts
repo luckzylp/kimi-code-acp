@@ -89,6 +89,7 @@ export function sessionRow(summary: {
   readonly id: string;
   readonly workDir: string;
   readonly additionalDirs?: readonly string[];
+  readonly sessionAdditionalDirs?: readonly string[];
   readonly title?: string;
   readonly updatedAt: number;
   readonly archived?: boolean;
@@ -96,7 +97,11 @@ export function sessionRow(summary: {
   return {
     sessionId: summary.id,
     cwd: resolve(summary.workDir),
-    additionalDirectories: summary.additionalDirs ?? [],
+    additionalDirectories: [
+      ...new Set(
+        [...(summary.additionalDirs ?? []), ...(summary.sessionAdditionalDirs ?? [])].map((dir) => resolve(dir)),
+      ),
+    ],
     ...(summary.title === undefined || summary.title.length === 0 ? {} : { title: summary.title }),
     updatedAt: new Date(summary.updatedAt).toISOString(),
     ...(summary.archived === true ? { archived: true } : {}),

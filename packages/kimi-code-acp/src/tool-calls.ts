@@ -27,6 +27,8 @@ import type {
 import type { ToolCallDeltaEvent, ToolCallStartedEvent, ToolResultEvent, ToolUpdatedEvent } from '@moonshot-ai/kimi-code-sdk';
 import type { ToolInputDisplay } from '@moonshot-ai/agent-core-v2/tool/toolInputDisplay';
 
+import { isResultParts, partsToAcpContent, resultImageUrls, type AcpImage } from './content';
+
 /** Bytes inspected to tell a text file from a blob. */
 const SNIFF_BYTES = 8 * 1024;
 /** Characters of a tool result kept in the card; the model has the full text. */
@@ -64,19 +66,25 @@ export function acpToolCallId(turnId: number, toolCallId: string): string {
 export function toolKind(name: string): ToolKind {
   switch (name) {
     case 'Read':
+      return 'read';
     case 'Glob':
     case 'Grep':
-      return 'read';
+      return 'search';
     case 'Write':
     case 'Edit':
       return 'edit';
     case 'Bash':
+    case 'Terminal':
       return 'execute';
+    case 'FetchURL':
     case 'WebFetch':
     case 'WebSearch':
       return 'fetch';
     case 'Think':
       return 'think';
+    case 'EnterPlanMode':
+    case 'ExitPlanMode':
+      return 'switch_mode';
     default:
       return 'other';
   }
@@ -116,8 +124,17 @@ function isReadableFile(path: string): boolean {
   }
 }
 
-/** What a location needs from a display block: the path it names. */
-export type DisplayPathLike = { readonly kind?: string; readonly path?: string } | undefined;
+/** What a location or a diff needs from a display block: the path and the edit text. */
+export type DisplayPathLike =
+  | {
+      readonly kind?: string;
+      readonly path?: string;
+      readonly before?: string;
+      readonly after?: string;
+      readonly content?: string;
+      readonly operation?: string;
+    }
+  | undefined;
 
 function displayPath(display: DisplayPathLike): string | undefined {
   if (display === undefined) return undefined;
@@ -135,12 +152,21 @@ function argsPath(args: unknown): string | undefined {
   return undefined;
 }
 
+/** The line a Read started at, so the editor opens the file where the model looked. */
+function firstLineRead(name: string | undefined, args: unknown): number | undefined {
+  if (name !== 'Read' || typeof args !== 'object' || args === null) return undefined;
+  const offset = (args as Record<string, unknown>)['line_offset'];
+  return typeof offset === 'number' && Number.isInteger(offset) && offset > 0 ? offset : undefined;
+}
+
 /** Locations the client may open: absolute paths that are regular text files. */
 export function toolCallLocations(
   args: unknown,
   display: DisplayPathLike,
   cwd: string | undefined,
+  name?: string,
 ): ToolCallLocation[] | undefined {
+  const line = firstLineRead(name, args);
   for (const candidate of [displayPath(display), argsPath(args)]) {
     if (candidate === undefined) continue;
     // `~` is the user's home in a shell, not in a path, and an attachment URI
@@ -149,21 +175,39 @@ export function toolCallLocations(
     // A relative path means nothing without the session's directory; replay
     // of a session whose directory is unknown still resolves an absolute one.
     const absolute = isAbsolute(candidate) ? candidate : cwd === undefined ? undefined : resolve(cwd, candidate);
-    if (absolute !== undefined && isReadableFile(absolute)) return [{ path: absolute }];
+    if (absolute !== undefined && isReadableFile(absolute)) {
+      return [line === undefined ? { path: absolute } : { path: absolute, line }];
+    }
   }
   return undefined;
+}
+
+/** The diff a display block carries: an edit or a file write with before/after text. */
+export function displayDiff(display: DisplayPathLike): ToolCallContent | undefined {
+  if (display === undefined || display.path === undefined) return undefined;
+  if (display.kind === 'diff' && display.before !== undefined && display.after !== undefined) {
+    return { type: 'diff', path: display.path, oldText: display.before, newText: display.after };
+  }
+  if (display.kind === 'file_io' && display.before !== undefined && display.after !== undefined) {
+    return { type: 'diff', path: display.path, oldText: display.before, newText: display.after };
+  }
+  return undefined;
+}
+
+/** A reviewed plan as a text block; `plan_review` has no diff shape. */
+function planReviewText(display: Extract<ToolInputDisplay, { kind: 'plan_review' }>): string | undefined {
+  if (display.plan.trim().length === 0) return undefined;
+  return display.path === undefined ? display.plan : `Plan saved to: ${display.path}\n\n${display.plan}`;
 }
 
 function startContent(event: ToolCallStartedEvent): ToolCallContent[] {
   const content: ToolCallContent[] = [];
   const display = event.display;
-  if (display?.kind === 'diff') {
-    content.push({
-      type: 'diff',
-      path: display.path,
-      oldText: display.before,
-      newText: display.after,
-    });
+  const diff = displayDiff(display);
+  if (diff !== undefined) content.push(diff);
+  if (display?.kind === 'plan_review') {
+    const plan = planReviewText(display);
+    if (plan !== undefined) content.push({ type: 'content', content: { type: 'text', text: plan } });
   }
   if (display?.kind === 'command') {
     const cwd = display.cwd === undefined ? '' : `# ${display.cwd}\n`;
@@ -186,16 +230,29 @@ function startContent(event: ToolCallStartedEvent): ToolCallContent[] {
  */
 export function resultContent(
   output: unknown,
-  options: { readonly codeBlock?: boolean } = {},
+  options: { readonly codeBlock?: boolean; readonly images?: ReadonlyMap<string, AcpImage> } = {},
 ): ToolCallContent[] {
+  // Multi-part results (a tool that returns text beside an image) keep their
+  // shape instead of collapsing to JSON. A plain string still gets the bounded
+  // preview and, for commands, the fenced code block.
+  if (isResultParts(output)) {
+    const content = partsToAcpContent(output, options.images);
+    if (content.length > 0) return content;
+  }
   const text = resultText(output);
   if (text.length === 0) return [];
   const truncated = text.length > RESULT_PREVIEW_CHARS;
   const omitted = text.length - RESULT_PREVIEW_CHARS;
-  const shown = truncated ? text.slice(omitted) : text;
+  const shown = truncated ? trimLeadingSurrogate(text.slice(omitted)) : text;
   const notice = truncated ? `… ${omitted.toLocaleString('en-US')} earlier characters omitted …\n` : '';
   const body = options.codeBlock === true ? `${notice}${fenced(shown)}` : `${notice}${shown}`;
   return [{ type: 'content', content: { type: 'text', text: body } }];
+}
+
+/** Drop a low surrogate left at the start of a slice cut between two code units. */
+export function trimLeadingSurrogate(text: string): string {
+  const code = text.charCodeAt(0);
+  return code >= 0xdc00 && code <= 0xdfff ? text.slice(1) : text;
 }
 
 /** A fence longer than any backtick run inside `text`, so the block cannot close early. */
@@ -240,6 +297,15 @@ function stringifyArgs(args: unknown): string {
   }
 }
 
+/** The same, indented, for a block the user reads inside an approval prompt. */
+function stringifyArgsIndented(args: unknown): string {
+  try {
+    return JSON.stringify(args, undefined, 2) ?? String(args);
+  } catch {
+    return String(args);
+  }
+}
+
 /** Per-call state the projection needs across events. */
 interface TrackedCall {
   readonly acpId: string;
@@ -254,6 +320,8 @@ interface TrackedCall {
   argsTimer: ReturnType<typeof setTimeout> | undefined;
   /** The display block the call rendered: a diff or command names its target. */
   readonly display: ToolInputDisplay | undefined;
+  /** The diff the card shows; kept on the completed card so an edit still reads as one. */
+  readonly diff: ToolCallContent | undefined;
   readonly terminalId: string | undefined;
   terminalBuffer: string;
   terminalTimer: ReturnType<typeof setTimeout> | undefined;
@@ -288,6 +356,8 @@ export interface ToolCallsOptions {
   /** The client appends `_meta.terminal_output_delta` chunks itself. */
   readonly terminalOutputDelta?: boolean;
   readonly emit: (notification: SessionNotification) => void;
+  /** Resolve a media URL in a tool result to an inline image, when the session can. */
+  readonly readImage?: (url: string) => Promise<AcpImage | undefined>;
   readonly now?: () => number;
 }
 
@@ -296,8 +366,11 @@ export class ToolCalls {
   private readonly calls = new Map<string, TrackedCall>();
   /** Latest call per engine tool-call id, for requests that carry no turn (an approval). */
   private readonly byEngineId = new Map<string, TrackedCall>();
+  /** Times a tool-call id was announced in its turn; a repeated id gets its own card. */
+  private readonly announcedCounts = new Map<string, number>();
   /** Calls detached into a background task, by task id, until the task ends. */
   private readonly byTask = new Map<string, TrackedCall>();
+  private disposed = false;
   private readonly now: () => number;
 
   constructor(private readonly options: ToolCallsOptions) {
@@ -316,21 +389,22 @@ export class ToolCalls {
     if (call === undefined) return undefined;
     const args = parseArgs(call.argsText);
     const content: ToolCallContent[] = [];
-    if (call.display?.kind === 'diff') {
-      content.push({
-        type: 'diff',
-        path: call.display.path,
-        oldText: call.display.before,
-        newText: call.display.after,
-      });
+    if (call.diff !== undefined) {
+      content.push(call.diff);
+    } else if (call.display?.kind === 'file_io' && call.display.operation === 'write' && call.display.content !== undefined) {
+      // A write's approval needs the text being written, not just the path.
+      content.push({ type: 'content', content: { type: 'text', text: call.display.content } });
     } else if (call.display?.kind === 'command') {
       content.push({ type: 'content', content: { type: 'text', text: call.display.command } });
       content.push({
         type: 'content',
         content: { type: 'text', text: `Working directory\n${commandCwd(call.display, this.options.cwd())}` },
       });
+    } else if (call.display?.kind === 'generic' && call.display.detail !== undefined) {
+      // An MCP call's arguments are its display: show them formatted.
+      content.push({ type: 'content', content: { type: 'text', text: stringifyArgsIndented(call.display.detail) } });
     }
-    const locations = toolCallLocations(args, call.display, this.options.cwd());
+    const locations = toolCallLocations(args, call.display, this.options.cwd(), call.name);
     return {
       toolCallId: call.acpId,
       title: call.title,
@@ -343,7 +417,12 @@ export class ToolCalls {
   }
 
   started(event: ToolCallStartedEvent): void {
-    const acpId = acpToolCallId(event.turnId, event.toolCallId);
+    const baseKey = acpToolCallId(event.turnId, event.toolCallId);
+    const count = (this.announcedCounts.get(baseKey) ?? 0) + 1;
+    this.announcedCounts.set(baseKey, count);
+    // A command after a compaction can reuse the same engine call id: give the
+    // new card its own id instead of replacing the older card's content.
+    const acpId = count === 1 ? baseKey : `${baseKey}:${count}`;
     const kind = toolKind(event.name);
     const command = commandOf(event.display, event.args);
     // Zed renders an execute tool's title as the command (a wrapping code block
@@ -365,6 +444,7 @@ export class ToolCalls {
       argsLengthAtFlush: stringifyArgs(event.args).length,
       argsTimer: undefined,
       display: event.display as ToolInputDisplay | undefined,
+      diff: displayDiff(event.display as ToolInputDisplay | undefined),
       terminalId,
       terminalBuffer: '',
       terminalTimer: undefined,
@@ -400,7 +480,7 @@ export class ToolCalls {
         status: 'pending',
         content,
         rawInput: event.args,
-        locations: toolCallLocations(event.args, event.display, this.options.cwd()),
+        locations: toolCallLocations(event.args, event.display, this.options.cwd(), event.name),
         ...(terminalId === undefined
           ? {}
           : { _meta: { terminal_info: { terminal_id: terminalId, cwd: commandCwd(event.display, this.options.cwd()) } } }),
@@ -408,9 +488,16 @@ export class ToolCalls {
     });
   }
 
+  /** The live card for an engine call id, following a repeated announcement's newest card. */
+  private currentCall(turnId: number, toolCallId: string): TrackedCall | undefined {
+    const baseKey = acpToolCallId(turnId, toolCallId);
+    const count = this.announcedCounts.get(baseKey) ?? 1;
+    return this.calls.get(count === 1 ? baseKey : `${baseKey}:${count}`);
+  }
+
   /** Argument deltas, streamed coarsely — the started upgrade carries the full set. */
   delta(event: ToolCallDeltaEvent): void {
-    const call = this.calls.get(acpToolCallId(event.turnId, event.toolCallId));
+    const call = this.currentCall(event.turnId, event.toolCallId);
     if (call === undefined) return;
     call.argsText += event.argumentsPart ?? '';
     if (call.argsText.length - call.argsLengthAtFlush < ARG_GROWTH_CHARS) {
@@ -421,7 +508,7 @@ export class ToolCalls {
   }
 
   updated(event: ToolUpdatedEvent): void {
-    const call = this.calls.get(acpToolCallId(event.turnId, event.toolCallId));
+    const call = this.currentCall(event.turnId, event.toolCallId);
     if (call === undefined) return;
     // A detached tool ends with an acknowledgment while its task keeps running:
     // remember the binding before the result arrives, and never let this
@@ -458,7 +545,7 @@ export class ToolCalls {
   }
 
   result(event: ToolResultEvent): void {
-    const call = this.calls.get(acpToolCallId(event.turnId, event.toolCallId));
+    const call = this.currentCall(event.turnId, event.toolCallId);
     if (call === undefined || call.finished) return;
     if (call.taskId !== undefined) {
       // The tool ended, but its task did not: the card and the terminal stay
@@ -480,12 +567,51 @@ export class ToolCalls {
     // Same replacement rule: a terminal card keeps its terminal, and the
     // output arrives through `_meta.terminal_output`; a card without one gets
     // the result as text (fenced for a command, so it reads like the command).
-    const content =
+    // An edit keeps its diff beside the result: the diff was the card's content
+    // while the call ran, and replacing it with a one-line result would lose it.
+    const status = event.isError === true ? 'failed' : 'completed';
+    const base =
       call.terminalId === undefined ? resultContent(event.output, { codeBlock: call.kind === 'execute' }) : [];
-    this.finishCall(call, event.isError === true ? 'failed' : 'completed', {
+    const content = call.diff === undefined || event.isError === true ? base : [call.diff, ...base];
+    this.finishCall(call, status, {
       content,
       rawOutput: event.output,
       exitCode: call.exitCode ?? (event.isError === true ? 1 : 0),
+    });
+    // Images in a tool result arrive after the text: resolving them reads the
+    // session's media store, so the result goes out first and is replaced by
+    // the same completed card with its image blocks once they are ready.
+    const urls = resultImageUrls(event.output);
+    if (call.terminalId === undefined && urls.length > 0 && this.options.readImage !== undefined) {
+      void this.emitResultImages(call.acpId, call.kind, event.output, status, call.diff, event.isError === true);
+    }
+  }
+
+  private async emitResultImages(
+    acpId: string,
+    kind: ToolKind,
+    output: unknown,
+    status: 'completed' | 'failed',
+    diff: ToolCallContent | undefined,
+    isError: boolean,
+  ): Promise<void> {
+    const urls = resultImageUrls(output);
+    const images = new Map<string, AcpImage>();
+    for (const url of new Set(urls)) {
+      const image = await this.options.readImage?.(url).catch(() => undefined);
+      if (image !== undefined) images.set(url, image);
+    }
+    if (this.disposed || images.size === 0) return;
+    const base = resultContent(output, { codeBlock: kind === 'execute', images });
+    const content = diff === undefined || isError ? base : [diff, ...base];
+    this.emit({
+      sessionId: this.options.sessionId,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: acpId,
+        status,
+        content,
+      },
     });
   }
 
@@ -609,10 +735,12 @@ export class ToolCalls {
 
   /** Drop timers for every in-flight call, e.g. when the session closes. */
   dispose(): void {
+    this.disposed = true;
     for (const call of this.calls.values()) this.clear(call);
     this.calls.clear();
     this.byEngineId.clear();
     this.byTask.clear();
+    this.announcedCounts.clear();
   }
 
   private clear(call: TrackedCall): void {
@@ -712,7 +840,9 @@ export class ToolCalls {
     const combined = call.liveText + output.text;
     call.liveTruncated ||= combined.length > LIVE_OUTPUT_MAX_CHARS;
     call.liveText =
-      combined.length > LIVE_OUTPUT_MAX_CHARS ? combined.slice(-LIVE_OUTPUT_MAX_CHARS) : combined;
+      combined.length > LIVE_OUTPUT_MAX_CHARS
+        ? trimLeadingSurrogate(combined.slice(-LIVE_OUTPUT_MAX_CHARS))
+        : combined;
     call.liveUnsent = true;
     // The first chunk goes out at once: a card that waits 250 ms for its first
     // line looks stalled, and the interval only exists to bound the rate.
