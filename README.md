@@ -354,9 +354,11 @@ verified end to end.** Present today:
   `state_update` running/idle) and a `session/prompt` acceptance receipt with a
   `messageId`; both share the same engine session machinery
 - **prompt suggestions**: after each turn the engine predicts the user's next
-  prompt and it is published as `prompt_suggestions_update` — gated on the
-  client advertising `session.promptSuggestions` and on the engine's
-  `prompt_prediction` experiment (`KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION=1`)
+  prompt and it is published as `prompt_suggestions_update` when the client
+  advertises `session.promptSuggestions`. ACP keeps prediction off by default
+  (2.12 removed the experimental toggle), so the adapter enables it in memory
+  for that connection only; clients that do not advertise suggestions never
+  spend a prediction request
 - **compaction updates**: clients that declare `session.compaction` get
   `compaction_update` in_progress/completed/cancelled/failed updates instead of
   transcript lines; `/compact` answers only when the compaction finishes, so a

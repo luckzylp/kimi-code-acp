@@ -12,6 +12,18 @@ patch, and a new ACP method or surface a minor bump.
 
 ## [Unreleased]
 
+## [0.49.1] - 2027-01-01
+
+### Fixed
+
+- Prompt suggestions work again for clients that advertise
+  `session.promptSuggestions`: booting with `clientKind: 'acp'` leaves 2.12's
+  engine prediction off by default, so the adapter enables it in the in-memory
+  config overlay for that connection only. Clients that do not advertise
+  suggestions keep the ACP default and spend no prediction request.
+- Added a protocol-suite case for the capability-gated prediction and updated
+  the e2e suggestion scenario (2.12 removed `KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION`).
+
 ## [0.49.0] - 2026-12-31
 
 ### Changed

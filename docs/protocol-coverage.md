@@ -4,7 +4,7 @@ Audit of the adapter against the ACP schemas shipped with
 `@agentclientprotocol/sdk@2.15.0` (v1 uses its `unstable` surface,
 `schema/v1/schema.unstable.json` — schema v1.38.0; v2 uses
 `experimental/v2/unstable`, the `v2.0.0-beta.7` draft of the same release), as of
-`@moonshot-ai/kimi-code-acp@0.49.0` on `@moonshot-ai/kimi-code@2.12.0`.
+`@moonshot-ai/kimi-code-acp@0.49.1` on `@moonshot-ai/kimi-code@2.12.0`.
 
 Legend: **implemented** — advertised and handled; **not used** — the client
 capability exists, but this agent intentionally does not use it; **not
@@ -131,7 +131,7 @@ does). stdio servers are declared with `environment_id: "local"`.
 | `config_option_update` | implemented | model / thinking / mode changes |
 | `session_info_update` | implemented | generated/fallback/user titles and `updatedAt`; the engine's prompt-derived placeholder is filtered |
 | `usage_update` | implemented | after setup, during a turn (throttled on model steps and tool results), at turn end, after compaction, and on configuration changes (always republished after a config change, even with unchanged numbers); an unchanged snapshot is otherwise not repeated |
-| `prompt_suggestions_update` | v1 only | after each turn when the client advertises `session.promptSuggestions` and the engine's `prompt_prediction` experiment is on; the pinned v2 draft's parser does not carry that client capability, so v2 sessions do not announce it (the translator already passes the update through for when the draft moves) |
+| `prompt_suggestions_update` | v1 only | after each turn when the client advertises `session.promptSuggestions`; the adapter enables the engine's prediction in the in-memory config overlay for that connection (ACP's default is off since 2.12, and config `[prompt_prediction] enabled = true` also enables it); the pinned v2 draft's parser does not carry that client capability, so v2 sessions do not announce it (the translator already passes the update through for when the draft moves) |
 | `cursor_update` | implemented | one per user prompt when the client advertises `session.cursors` (v1 and v2); live prompts anchor after the previous entity, replayed ones before their message; `capabilities.fork` always, `capabilities.rewind` only for a client that also declares `session.rewind` |
 | `session_rewound` | implemented | after `session/rewind`, before its response, to a client that declares `session.rewind`; names the cursor and invalidates it and every cursor anchored past it |
 | `notice` | implemented | engine errors/warnings, failed commands, configuration diagnostics, session warnings (AGENTS.md, missing additional directories, managed policy fallbacks), failed MCP servers, blocked/failed hooks, attachments left out, and model-retry progress (`turn.step.retrying`: when the next attempt comes, what failed, its status) when the client advertises `session.notices` (always on v2); a transcript message is the fallback |
