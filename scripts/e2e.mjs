@@ -682,9 +682,9 @@ async function mcpV2Scenario() {
 }
 
 /**
- * Prompt suggestions: with the engine's prediction experiment on and the client
- * advertising `session.promptSuggestions`, a turn publishes the predicted next
- * prompt as ACP's `prompt_suggestions_update`.
+ * Prompt suggestions: a client that advertises `session.promptSuggestions`
+ * opts into prediction (ACP keeps it off by default), so a turn publishes the
+ * predicted next prompt as ACP's `prompt_suggestions_update`.
  */
 async function suggestionScenario() {
   await withAgent(
@@ -693,7 +693,6 @@ async function suggestionScenario() {
         { kind: 'text', text: 'the answer' },
         { kind: 'text', text: JSON.stringify({ show: 'yes', message: 'run the tests' }) },
       ],
-      env: { KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION: '1' },
     },
     async ({ agent, workDir }) => {
       await agent.request('initialize', {

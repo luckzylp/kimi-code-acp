@@ -3317,6 +3317,39 @@ test('later prompts never regenerate the title', async () => {
   );
 });
 
+test('a client that advertises prompt suggestions opts into prediction', async () => {
+  await withAgent(
+    {
+      script: [
+        { kind: 'text', text: 'the answer' },
+        { kind: 'text', text: JSON.stringify({ show: 'yes', message: 'run the tests' }) },
+      ],
+    },
+    async ({ agent, workDir }) => {
+      const capabilities = zedCapabilities();
+      capabilities.session = { ...capabilities.session, promptSuggestions: {} };
+      await boot(agent, { capabilities });
+      const sessionId = await newSession(agent, workDir);
+      await prompt(agent, sessionId, 'hello');
+      await waitFor(
+        () =>
+          updates(agent).some(
+            (update) =>
+              update.sessionUpdate === 'prompt_suggestions_update' &&
+              (update.suggestions ?? []).length > 0,
+          ),
+        'the prompt suggestion',
+        20_000,
+      );
+      const suggestion = updates(agent)
+        .filter((update) => update.sessionUpdate === 'prompt_suggestions_update')
+        .at(-1);
+      const text = suggestion?.suggestions?.[0]?.prompt?.[0]?.text;
+      if (text !== 'run the tests') throw new Error(`unexpected suggestion: ${JSON.stringify(text)}`);
+    },
+  );
+});
+
 test('a failed title keeps the fallback, with no retry', async () => {
   await withAgent(
     {

@@ -57,6 +57,7 @@ import {
   methods,
   RequestError,
 } from '@agentclientprotocol/sdk/unstable';
+import { ConfigTarget, IConfigService } from '@moonshot-ai/agent-core-v2';
 import {
   createKimiHarness,
   parseDaemonFileUrl,
@@ -737,6 +738,36 @@ async function attachClientMcpServers(
   }
 }
 
+/**
+ * Open the engine's prompt prediction for a client that renders suggestions.
+ *
+ * Booting with `clientKind: 'acp'` leaves prediction off by default (2.12
+ * otherwise predicts after every turn and spends a model request). A client
+ * that advertises `session.promptSuggestions` asks for it explicitly, so the
+ * in-memory config overlay turns it on for this process without touching
+ * config.toml; clients that did not ask keep the ACP default.
+ */
+async function enablePromptPrediction(session: KimiSession): Promise<void> {
+  const accessor = (
+    session as unknown as {
+      readonly rpc?: {
+        readonly engineAccessor?: { get<T>(id: unknown): T };
+      };
+    }
+  ).rpc?.engineAccessor;
+  if (accessor === undefined) return;
+  try {
+    await accessor
+      .get<IConfigService>(IConfigService)
+      .set('promptPrediction', { enabled: true }, ConfigTarget.Memory);
+  } catch (error) {
+    log.warn('acp: could not enable prompt prediction for this client', {
+      sessionId: session.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 /** Bind one engine session to the ACP session id and its handlers. */
 async function registerSession(state: AgentState, session: KimiSession): Promise<SessionEntry> {
   const v2 = state.protocol === 2;
@@ -746,6 +777,7 @@ async function registerSession(state: AgentState, session: KimiSession): Promise
   state.deletedSessions.delete(session.id);
   const existing = state.sessions.get(session.id);
   if (existing !== undefined) return existing;
+  if (state.capabilities.promptSuggestions === true) await enablePromptPrediction(session);
   const storedKeys = storedPromptKeys(session);
   if (storedKeys.size > 0) {
     const keys = state.v2PromptKeys.get(session.id) ?? new Map<string, string>();
